@@ -82,6 +82,15 @@
       "combine_below": 14,
       "write_to": "water"
     },
+"coastline": {
+      "minzoom": 0,
+      "maxzoom": 14,
+            "source": "/coastline/lines.shp",
+      "source_columns": [],
+      "simplify_below": 13,
+      "simplify_level": 0.0001,
+      "simplify_algorithm": "visvalingam"
+    },
     "water_name": {
       "minzoom": 2,
       "maxzoom": 14
