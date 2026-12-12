@@ -1095,6 +1095,12 @@ function way_function()
 			class = "ocean"
 		elseif waterway ~= "" then
 			class = "river"
+		elseif water == "river" or water == "stream" or water == "canal" or water == "ditch" then
+			-- Modern OSM maps a river AREA as natural=water + water=river, with
+			-- no waterway tag at all. Without this every riverbank in the extract
+			-- is filed as a lake: 400 random z13 tiles gave 101 lakes and zero
+			-- rivers, the Trent and the Humber included.
+			class = "river"
 		end
 		if class == "lake" and Find("wikidata") == "Q192770" then
 			return
@@ -1103,7 +1109,7 @@ function way_function()
 			return
 		end
 		Layer("water")
-		SetMinZoomByArea()
+		SetMinZoomByAreaWater()
 		Attribute("class", class)
 
 		if Find("intermittent") == "yes" then
@@ -1279,6 +1285,43 @@ function SetBrunnelAttributes()
 end
 
 -- Set minimum zoom level by area
+-- Water earns its zoom differently from everything else, because the hatch
+-- that rides it is the point. A riverbank is long and thin -- the Tees runs
+-- 40km at 30m wide -- so its AREA is tiny and SetMinZoomByArea files it with
+-- ponds at z13-15. The old OpenMapTiles source carried 23 water polygons over
+-- Durham at z8 where this build carries 6, and the missing 17 are exactly the
+-- ones whose ticks used to pile into each other at every bend.
+--
+-- Three zooms more generous, floored at 5. No grid risk: the ocean comes from
+-- the split shapefile and is hatched off coastline LINES now, while lakes and
+-- riverbanks arrive from the PBF as whole closed ways with no seams.
+function SetMinZoomByAreaWater()
+	local area = Area()
+	if not area or area <= 0 then
+		MinZoom(14)
+		return
+	end
+	if area > ZRES5 ^ 2 then
+		MinZoom(5)
+	elseif area > ZRES7 ^ 2 then
+		MinZoom(6)
+	elseif area > ZRES8 ^ 2 then
+		MinZoom(7)
+	elseif area > ZRES9 ^ 2 then
+		MinZoom(8)
+	elseif area > ZRES10 ^ 2 then
+		MinZoom(9)
+	elseif area > ZRES11 ^ 2 then
+		MinZoom(10)
+	elseif area > ZRES12 ^ 2 then
+		MinZoom(11)
+	elseif area > ZRES13 ^ 2 then
+		MinZoom(12)
+	else
+		MinZoom(13)
+	end
+end
+
 function SetMinZoomByArea()
 	local area = Area()
 	-- SAFETY CHECK: If area is missing, zero, or negative (malformed data),
