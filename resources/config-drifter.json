@@ -25,13 +25,13 @@
       "maxzoom": 14
     },
     "waterway": {
-      "minzoom": 8,
+      "minzoom": 0,
       "maxzoom": 14,
       "simplify_below": 12,
       "simplify_level": 0.0003
     },
     "waterway_detail": {
-      "minzoom": 12,
+      "minzoom": 0,
       "maxzoom": 14,
       "write_to": "waterway"
     },
