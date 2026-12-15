@@ -1,3 +1,30 @@
+<!-- drifter-fork-note -->
+# tilemaker — the Drifter fork
+
+Upstream's README is below. **What is ours, and nothing else:**
+
+```
+resources/config-drifter.json   layers, zoom ranges, shapefile sources
+resources/process-drifter.lua   OSM tags -> layers and attributes
+resources/.gitignore            ignores the generated river-spans.lua
+```
+
+Those two files, plus the style, decide everything about the map. The other
+files in `resources/` are upstream's and stay where they are — moving them
+for tidiness makes permanent merge conflicts.
+
+Branch `hatch` carries the current work:
+the multilingual name injector (13 languages at all 16 call sites), and
+waterways ranked by how far the whole river reaches.
+
+Driven by
+[`kuuleo/sequentially-generate-planet-mbtiles`](https://github.com/kuuleo/sequentially-generate-planet-mbtiles),
+which clones this into `~/.cache/`. Reasoning lives in
+[`kuuleo/drifter`](https://github.com/kuuleo/drifter) under `docs/tiles.md`
+and `docs/languages.md`.
+
+---
+
 # tilemaker
 
 tilemaker creates vector tiles (in Mapbox Vector Tile format) from an .osm.pbf planet extract, as typically downloaded from providers like Geofabrik. It aims to be 'stack-free': you need no database and there is only one executable to install.
