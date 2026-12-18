@@ -96,7 +96,7 @@
       "maxzoom": 14
     },
     "water_name_detail": {
-      "minzoom": 9,
+      "minzoom": 0,
       "maxzoom": 14,
       "write_to": "water_name"
     },
