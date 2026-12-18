@@ -701,14 +701,33 @@ function way_function()
 	local write_name = false
 	local construction = Find("construction")
 
-	-- get water names to show
+	-- Named water, of any kind: rivers, brooks, ditches, ponds, basins.
+	--
+	-- This used to be MinZoom(9) flat, with a comment saying "allow names to
+	-- appear much earlier instead of Zoom 14". It worked, and then some: 1,221
+	-- labels in one z9 frame over Derby, against 28 real rivers and 2 city
+	-- names. Memorial Fountain and Feed pond were competing with NOTTINGHAM.
+	--
+	-- Now it obeys the same ranking as the river lines. A named river is in
+	-- the span table and keeps the zoom it earned; a brook, pond or ditch is
+	-- not, so it takes the default and arrives when there is room for it.
+	--
+	-- It also wrote name:latin alone, so all 1,221 were monolingual while the
+	-- properly-handled rivers carried thirteen languages. And it wrote no
+	-- class at all, which is why water-name-lakeline could only filter on
+	-- geometry type and drew every one of them.
 	if natural == "water" or waterway ~= "" then
 		local name = Find("name")
 		if name ~= "" then
 			Layer("water_name", false)
 			Attribute("name:latin", name)
-			-- Allow names to appear much earlier (Zoom 9) instead of Zoom 14
-			MinZoom(9)
+			SetMultilingualNames()
+			if waterway ~= "" then
+				Attribute("class", waterway)
+			else
+				Attribute("class", "lake")
+			end
+			MinZoom(RIVER_MINZOOM[tonumber(Id())] or RIVER_DEFAULT_MINZOOM)
 		end
 	end
 	-- Miscellaneous preprocessing
