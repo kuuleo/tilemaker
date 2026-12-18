@@ -962,7 +962,23 @@ function way_function()
 							net = "gb-motorway"
 						end
 					elseif ref:match("^A%d") then
-						if highway == "trunk" then
+						if highway == "motorway" then
+							-- A1(M), A38(M), A66(M) and the rest. An A-road
+							-- built to motorway standard is signed BLUE in
+							-- Britain, exactly like an M road -- the ref keeps
+							-- its A number but the sign does not care.
+							--
+							-- Without this they fell through to net = "road",
+							-- the style's coalesce found no gb- sprite, and
+							-- they drew as US escutcheons in the middle of
+							-- England. Same longitude split as the M branch.
+							local lon = Centroid()[1]
+							if lon < -5.45 then
+								net = "ie-motorway"
+							else
+								net = "gb-motorway"
+							end
+						elseif highway == "trunk" then
 							net = "gb-trunk"
 						elseif highway == "primary" then
 							net = "gb-primary"
