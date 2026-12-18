@@ -117,9 +117,16 @@ function node_function(node)
 		Layer("aerodrome_label")
 		SetNameAttributes(node)
 		SetMultilingualNames()
-		Attribute("iata", Find("iata"))
+		-- Only write these when they exist. Find() returns "" for an aerodrome
+		-- with no code, and tilemaker writes the attribute anyway -- so
+		-- ["has","iata"] in the style was true for all 903 aerodromes in
+		-- Britain and Ireland, 755 of them farm airstrips, and the layer
+		-- named "airport-label-major" selected every one of them.
+		local iata = Find("iata")
+		if iata ~= "" then Attribute("iata", iata) end
 		SetEleAttributes(node)
-		Attribute("icao", Find("icao"))
+		local icao = Find("icao")
+		if icao ~= "" then Attribute("icao", icao) end
 
 		local aerodrome_value = Find("aerodrome")
 		local class
@@ -1093,9 +1100,13 @@ function way_function()
 		Layer("aerodrome_label")
 		SetNameAttributes()
 		SetMultilingualNames()
-		Attribute("iata", Find("iata"))
+		-- See the node_function site above: an empty string still creates the
+		-- attribute, which makes a "has" filter meaningless.
+		local iata = Find("iata")
+		if iata ~= "" then Attribute("iata", iata) end
 		SetEleAttributes()
-		Attribute("icao", Find("icao"))
+		local icao = Find("icao")
+		if icao ~= "" then Attribute("icao", icao) end
 
 		local aerodrome = Find(aeroway)
 		local class
