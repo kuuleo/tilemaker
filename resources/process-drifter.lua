@@ -1172,6 +1172,20 @@ function way_function()
 		Layer("building")
 		SetBuildingHeightAttributes()
 		SetMinZoomByArea()
+
+		-- Buildings reached the style carrying render_height and
+		-- render_min_height and NOTHING else. Measured over central Derby:
+		-- 1,762 buildings, two attributes, and 95% of them under 10m -- so
+		-- height is the only axis and it is almost constant. There was no
+		-- way to tell a church from a shed, which is what a varied fill
+		-- needs if it is to be data rather than decoration.
+		--
+		-- OSM puts that on the building tag itself: house, residential,
+		-- retail, industrial, church, school, farm. Write it through.
+		local building_class = Find("building")
+		if building_class ~= "" and building_class ~= "yes" then
+			Attribute("class", building_class)
+		end
 	end
 
 	-- Set 'housenumber'
