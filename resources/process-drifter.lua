@@ -1186,6 +1186,33 @@ function way_function()
 		if building_class ~= "" and building_class ~= "yes" then
 			Attribute("class", building_class)
 		end
+
+		-- Hatch bucket, for the engraved building fills.
+		--
+		-- The reference engravings fill each parcel with ruled hatching at
+		-- its own angle, and MapLibre has no fill-pattern rotation -- so the
+		-- angle has to be a sprite chosen by a data expression. Nothing in
+		-- these tiles could choose it: features carry no id (measured, all
+		-- zero) and the lua has no access to the footprint's vertices, only
+		-- Area, Length, Centroid and Id. So orientation is not computable
+		-- here and the bucket comes from the OSM id instead.
+		--
+		-- Hashing the id rather than randomising is not a shortcut, it is
+		-- the requirement: a building straddling a tile boundary is rendered
+		-- once per tile, and a random angle would put a seam down every tile
+		-- edge. Same id, same bucket, everywhere.
+		--
+		-- Honest limit: this gives RANDOM angles, not CONTRASTING ones. With
+		-- six buckets about 17% of touching pairs match and will blur
+		-- together. Acceptable for buildings only because each one now
+		-- carries a 1.2px outline, so the hatch is texture and the ink does
+		-- the delineating. Fields would need real local contrast.
+		--
+		-- Costs nothing and changes no pixels until a sprite set exists.
+		local oid = tonumber(Id())
+		if oid then
+			Attribute("hb", tostring(math.fmod(oid, 6)))
+		end
 	end
 
 	-- Set 'housenumber'
