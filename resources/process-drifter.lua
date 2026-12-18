@@ -83,11 +83,40 @@ node_keys = {
 	"waterway",
 }
 function node_function(node)
+	-- OCEANS AND SEAS ARE INTERCEPTED FIRST, and this placement is the whole
+	-- point. The `place` block further down catches EVERY node with a place
+	-- tag -- `if place ~= ""` -- and ends in `return`. An ocean has a place
+	-- tag, so it was claimed there, written to the `place` layer at the
+	-- default minzoom 13, and never reached the ocean code at the bottom.
+	--
+	-- That cost three days in June 2026: the block was added at the bottom on
+	-- the 1st ("to get water names to show up"), did nothing, and was moved to
+	-- the top on the 4th once the early return was found. That fix landed on
+	-- process-bright.lua, which this build does not use, so the dead copy sat
+	-- here until 2026-12-17.
+	--
+	-- No symptom in the britain-and-ireland extract: OSM has six sea features
+	-- here and they are ways and relations, not nodes. On a planet build every
+	-- ocean IS a node, and every one of them would have been invisible.
+	local place_val = Find("place")
+	if place_val == "" and node then
+		place_val = node:Find("place")
+	end
+	if place_val == "ocean" or place_val == "sea" then
+		Layer("water_name", false)
+		SetNameAttributes(node)
+		SetMultilingualNames()
+		Attribute("class", place_val)
+		MinZoom(2)
+		return
+	end
+
 	-- Write 'aerodrome_label'
 	local aeroway = Find("aeroway")
 	if aeroway == "aerodrome" then
 		Layer("aerodrome_label")
 		SetNameAttributes(node)
+		SetMultilingualNames()
 		Attribute("iata", Find("iata"))
 		SetEleAttributes(node)
 		Attribute("icao", Find("icao"))
@@ -180,22 +209,13 @@ function node_function(node)
 		AttributeNumeric("rank", 1)
 		Attribute("class", natural)
 		SetNameAttributes(node)
+		SetMultilingualNames()
 		return
 	end
 	if natural == "bay" then
 		Layer("water_name")
 		SetNameAttributes(node)
 		SetMultilingualNames()
-		return
-	end
-	-- INSERT YOUR NEW OCEAN CODE HERE:
-	local place = Find("place")
-	if place == "ocean" or place == "sea" then
-		Layer("water_name", false)
-		SetNameAttributes(node) -- This automatically sets name:latin and other name fields!
-		SetMultilingualNames()
-		Attribute("class", place) -- Keeps the OMT schema standard class
-		MinZoom(2)
 		return
 	end
 end
@@ -1037,6 +1057,7 @@ function way_function()
 	if aeroway == "aerodrome" then
 		Layer("aerodrome_label")
 		SetNameAttributes()
+		SetMultilingualNames()
 		Attribute("iata", Find("iata"))
 		SetEleAttributes()
 		Attribute("icao", Find("icao"))
@@ -1210,10 +1231,12 @@ function way_function()
 		Layer("park")
 		Attribute("class", boundary)
 		SetNameAttributes()
+		SetMultilingualNames()
 	elseif leisure == "nature_reserve" then
 		Layer("park")
 		Attribute("class", leisure)
 		SetNameAttributes()
+		SetMultilingualNames()
 	end
 
 	-- POIs ('poi' and 'poi_detail')
