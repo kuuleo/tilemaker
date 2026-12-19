@@ -1297,7 +1297,24 @@ function way_function()
 		if class == "ocean" and isClosed and (AreaIntersecting("ocean") / Area() > 0.98) then
 			return
 		end
-		Layer("water")
+		-- **true = this is an AREA.** tilemaker's is_area defaults to false,
+		-- so this wrote every lake and river as a LINE. Measured in the live
+		-- tiles: class=lake and class=river appeared only as LineString and
+		-- MultiLineString, never once as a polygon, while ocean came through
+		-- as polygons because it arrives from the shapefile path instead of
+		-- this function.
+		--
+		-- Consequences, all of which looked like separate problems:
+		--   * lakes were never FILLED, so the paper-coloured water fill could
+		--     not paint over anything
+		--   * rivers had no polygon, so a wide river could never show banks
+		--     and the only lever left was faking width with line thickness
+		--   * coastline-hatch-lake filters Polygon + class != ocean and has
+		--     therefore never matched a single feature since it was written
+		--
+		-- Safe here because line 1285 already returns on `not isClosed`, so
+		-- everything reaching this point is a closed ring.
+		Layer("water", true)
 		SetMinZoomByArea()
 		Attribute("class", class)
 
