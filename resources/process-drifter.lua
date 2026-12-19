@@ -1149,7 +1149,24 @@ function way_function()
 		-- this every named river switched on together at the layer's blanket
 		-- zoom -- 390 in one view over Ireland, the Shannon drawn exactly like
 		-- a field drain.
-		MinZoom(RIVER_MINZOOM[tonumber(Id())] or RIVER_DEFAULT_MINZOOM)
+		--
+		-- The same number also goes out as an attribute, because it fixes the
+		-- OTHER half of that complaint. Ranking decided WHEN a river appears;
+		-- the style still drew every one of them at the same width, so the
+		-- Tyne and a beck were both 3.4px at z12.
+		--
+		-- True width would come from the river POLYGON (area over centreline
+		-- length), but the stretches that look wrong are exactly the ones with
+		-- no polygon mapped -- where a polygon exists the paper-coloured fill
+		-- already erases the centreline and the banks take over. So span is
+		-- the proxy: a river reaching 378km is wide, one reaching 2km is not.
+		-- Costs nothing, since the table is already loaded.
+		--
+		-- Low rank = reaches far = draw it wider. The style multiplies its
+		-- zoom ramp by a factor derived from this.
+		local river_rank = RIVER_MINZOOM[tonumber(Id())] or RIVER_DEFAULT_MINZOOM
+		MinZoom(river_rank)
+		AttributeNumeric("rank", river_rank)
 		SetNameAttributes()
 		SetMultilingualNames()
 		SetBrunnelAttributes()
