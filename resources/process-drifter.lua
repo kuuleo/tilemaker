@@ -10,6 +10,7 @@
 -- container. pcall so a missing table is harmless: every waterway then takes
 -- the default zoom, which is exactly the behaviour before any of this.
 RIVER_MINZOOM = {}
+RIVER_SPAN = {}
 pcall(dofile, "/config/river-spans.lua")
 RIVER_DEFAULT_MINZOOM = 12
 --------
@@ -1164,9 +1165,21 @@ function way_function()
 		--
 		-- Low rank = reaches far = draw it wider. The style multiplies its
 		-- zoom ramp by a factor derived from this.
-		local river_rank = RIVER_MINZOOM[tonumber(Id())] or RIVER_DEFAULT_MINZOOM
-		MinZoom(river_rank)
-		AttributeNumeric("rank", river_rank)
+		local wid = tonumber(Id())
+		MinZoom(RIVER_MINZOOM[wid] or RIVER_DEFAULT_MINZOOM)
+
+		-- Span itself, in thousandths of a degree, NOT the minzoom derived
+		-- from it. Writing the rank was tried first and does nothing: rank IS
+		-- a minzoom, so at any given zoom the visible rivers all share one by
+		-- construction. Measured over every z8 river line, 80% were rank 8
+		-- and 99% were 7 or 8, so a width factor built on it moved almost
+		-- nothing.
+		--
+		-- The span underneath is continuous and spreads properly: p50 0.033,
+		-- p95 0.342, max 1.44 degrees. Quantising it to six integer zooms was
+		-- what destroyed the signal -- minzoom and width are different
+		-- questions and the rounding that suits one ruins the other.
+		AttributeNumeric("span", RIVER_SPAN[wid] or 0)
 		SetNameAttributes()
 		SetMultilingualNames()
 		SetBrunnelAttributes()
