@@ -782,7 +782,19 @@ function way_function()
 
 	-- Administrative boundaries
 	-- https://openmaptiles.org/schema/#boundary
-	if isBoundary and not (Find("maritime") == "yes") then
+	-- Write maritime boundaries WITH a flag rather than dropping them.
+	--
+	-- This used to be `not (Find("maritime") == "yes")`, which skipped them
+	-- entirely. That put a cartographic policy in the build: no style reading
+	-- these tiles could draw a maritime boundary even if it wanted one, and
+	-- the style's own ["!=","maritime",1] filter could never fire, because
+	-- the field was never written. A legacy filter's != against a MISSING
+	-- property is TRUE, so that test passed everything it was meant to stop
+	-- -- a filter that looks like it is protecting the sea and is not.
+	--
+	-- The schema has the field for exactly this reason. Write it, let the
+	-- style decide.
+	if isBoundary then
 		local mz = 0
 		if admin_level >= 3 and admin_level < 5 then
 			mz = 4
@@ -797,6 +809,11 @@ function way_function()
 		Layer("boundary")
 		AttributeNumeric("admin_level", admin_level)
 		MinZoom(mz)
+		if Find("maritime") == "yes" then
+			AttributeNumeric("maritime", 1)
+		else
+			AttributeNumeric("maritime", 0)
+		end
 		-- disputed status (0 or 1). some styles need to have the 0 to show it.
 		local disputed = Find("disputed")
 		if disputed == "yes" then
