@@ -575,7 +575,24 @@ const Linestring &OsmLuaProcessing::linestringCached() {
 const MultiLinestring &OsmLuaProcessing::multiLinestringCached() {
 	if (!multiLinestringInited) {
 		multiLinestringInited = true;
-		multiLinestringCache = osmStore.wayListMultiLinestring(outerWayVecPtr->cbegin(), outerWayVecPtr->cend());
+		// **Inner ways too.** This took only the OUTER ways, so writing a
+		// multipolygon relation as a line produced its outline and discarded
+		// every hole. For water that means a lake's islands vanish: measured
+		// on Lower Lough Erne, 108 polygon rings came out as 10 lines, and
+		// the islands rendered as open water.
+		//
+		// The polygon path a few lines below already passes both vectors --
+		// only the linestring path was one-sided. An island's shore is a
+		// shoreline like any other, which is exactly why the ocean keeps its
+		// islands: its line source carries every coastline way, inner or not.
+		multiLinestringCache = osmStore.wayListMultiLinestring(
+			outerWayVecPtr->cbegin(), outerWayVecPtr->cend());
+		if (innerWayVecPtr != nullptr && !innerWayVecPtr->empty()) {
+			MultiLinestring inner = osmStore.wayListMultiLinestring(
+				innerWayVecPtr->cbegin(), innerWayVecPtr->cend());
+			multiLinestringCache.insert(multiLinestringCache.end(),
+				inner.begin(), inner.end());
+		}
 	}
 	return multiLinestringCache;
 }
