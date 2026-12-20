@@ -1318,6 +1318,28 @@ function way_function()
 		SetMinZoomByArea()
 		Attribute("class", class)
 
+		-- **And the same ring again as a LINE.**
+		--
+		-- A clipped LINE stops; a clipped POLYGON has to close itself, and
+		-- that closing edge is indistinguishable from shoreline. Anything
+		-- stroking the polygon boundary therefore strokes the tile cut.
+		-- Measured on Derwent Water at z13: three perfectly horizontal runs
+		-- in the outer ring, 2216, 438 and 351 units long, all sitting at
+		-- y = -20 and y = 4117 -- the buffer edges -- and the lake hatch drew
+		-- ticks straight across open water at latitude 54.5719.
+		--
+		-- This is the fix the OCEAN already uses and the reason it has no
+		-- grid: docs/tiles.md, "the fix is a line source, because a clipped
+		-- line stops where a clipped polygon gains an edge". combine_below
+		-- does not help -- tilemaker groups features into a multipolygon but
+		-- keeps the rings, so the cut survives.
+		--
+		-- The polygon stays, because the FILL still needs it. Only what gets
+		-- stroked changes.
+		Layer("water_outline", false)
+		SetMinZoomByArea()
+		Attribute("class", class)
+
 		if Find("intermittent") == "yes" then
 			Attribute("intermittent", 1)
 		end

@@ -91,6 +91,13 @@
       "simplify_level": 0.0001,
       "simplify_algorithm": "visvalingam"
     },
+    "water_outline": {
+      "minzoom": 6,
+      "maxzoom": 14,
+      "simplify_below": 12,
+      "simplify_level": 0.0003,
+      "simplify_algorithm": "visvalingam"
+    },
     "water_name": {
       "minzoom": 2,
       "maxzoom": 14
