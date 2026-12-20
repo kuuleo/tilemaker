@@ -1032,8 +1032,29 @@ function way_function()
 						elseif highway == "primary" then
 							net = "gb-primary"
 						else
-							net = "road"
+							-- An A-road that is neither trunk nor primary is
+							-- still signed in Britain, on the same white
+							-- plate as a B-road. Falling to "road" put a US
+							-- escutcheon on it.
+							net = "gb-primary"
 						end
+					elseif ref:match("^B%d") then
+						-- **A B-road wears the same plate as a non-primary
+						-- A-road: white ground, black text, black border.**
+						-- There was no B branch at all, so every B-road in
+						-- Britain fell to net = "road" and drew as a US
+						-- escutcheon. Measured around Derby at z11: 117 of
+						-- them against 48 gb-primary and 17 gb-trunk.
+						--
+						-- gb-primary IS that white plate -- checked in the
+						-- sprite sheet, rgb(255,255,255) on black -- so no
+						-- new artwork is needed. gb-trunk is the GREEN
+						-- primary-route sign, rgb(0,103,71) with yellow
+						-- numerals, and the existing trunk/primary split
+						-- already matches what Apple and Google draw: A52,
+						-- A453, A6514, A60, A6, A46 green; A609, A608,
+						-- A6002, A6005 white.
+						net = "gb-primary"
 					elseif ref:match("^N%d") then
 						net = "ie-national"
 					elseif ref:match("^R%d") then
