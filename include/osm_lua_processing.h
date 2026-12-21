@@ -156,6 +156,7 @@ public:
 
 	// Returns length
 	double Length();
+	double EdgeAngle();
 	
 	// Return centroid lat/lon
 	kaguya::optional<std::vector<double>> Centroid(kaguya::VariadicArgType algorithm);

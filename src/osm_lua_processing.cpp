@@ -1,3 +1,5 @@
+#include <cmath>
+#include <algorithm>
 #include <iostream>
 
 #include "osm_lua_processing.h"
@@ -187,6 +189,7 @@ bool rawIsClosed() { return osmLuaProcessing->IsClosed(); }
 bool rawIsMultiPolygon() { return osmLuaProcessing->IsMultiPolygon(); }
 double rawArea() { return osmLuaProcessing->Area(); }
 double rawLength() { return osmLuaProcessing->Length(); }
+double rawEdgeAngle() { return osmLuaProcessing->EdgeAngle(); }
 kaguya::optional<std::vector<double>> rawCentroid(kaguya::VariadicArgType algorithm) { return osmLuaProcessing->Centroid(algorithm); }
 void rawModifyId(const int newId) { return osmLuaProcessing->ModifyId(newId); }
 void rawLayer(const std::string& layerName, bool area) { return osmLuaProcessing->Layer(layerName, area); }
@@ -265,6 +268,7 @@ OsmLuaProcessing::OsmLuaProcessing(
 	luaState["Area"] = &rawArea;
 	luaState["AreaIntersecting"] = &rawAreaIntersecting;
 	luaState["Length"] = &rawLength;
+	luaState["EdgeAngle"] = &rawEdgeAngle;
 	luaState["Centroid"] = &rawCentroid;
 	luaState["Layer"] = &rawLayer;
 	luaState["LayerAsCentroid"] = &rawLayerAsCentroid;
@@ -552,6 +556,57 @@ double OsmLuaProcessing::multiPolygonArea(const MultiPolygon &mp) const {
 }
 
 // Returns length
+// **The bearing of a parcel's longest edge, in degrees 0-180.**
+//
+// Hatching a polygon with a global pattern is the thing that makes an
+// engraved map look computed: the lines have no idea what shape they are
+// inside, so they meet the boundary at whatever angle the grid happens to
+// give, and the parcel reads as a hole cut in wallpaper. In the hand-drawn
+// originals the rows run PARALLEL to the plot's own edge, and that agreement
+// between fill and boundary is most of why they read as drawn.
+//
+// The lua API has no access to vertices -- Area, Length and Centroid are the
+// whole geometric vocabulary -- so this cannot be done in the profile. It is
+// about twenty lines here and it unlocks a per-parcel angle in the tiles,
+// which the style can then use to pick a hatch sprite that agrees with the
+// shape instead of one hashed from the OSM id.
+//
+// Longest edge rather than principal axis on purpose: for the rectangles and
+// near-rectangles that fields, parks and woods mostly are, they agree, and
+// the longest edge is both cheaper and more robust on an L-shaped parcel,
+// where a principal axis points somewhere no edge actually runs.
+//
+// Returns -1 when there is no ring to measure, so the profile can fall back
+// to the hashed bucket rather than silently claiming an angle of zero.
+double OsmLuaProcessing::EdgeAngle() {
+	if (!IsClosed()) return -1.0;
+
+	auto longestIn = [](const Ring &ring, double &bestLen, double &bestAng) {
+		for (std::size_t i = 0; i + 1 < ring.size(); i++) {
+			const double dx = ring[i + 1].x() - ring[i].x();
+			const double dy = ring[i + 1].y() - ring[i].y();
+			const double len = dx * dx + dy * dy;       // compare squared
+			if (len > bestLen) {
+				bestLen = len;
+				double a = std::atan2(dy, dx) * 180.0 / M_PI;
+				while (a < 0.0) a += 180.0;
+				while (a >= 180.0) a -= 180.0;
+				bestAng = a;
+			}
+		}
+	};
+
+	double bestLen = 0.0, bestAng = -1.0;
+	if (isRelation) {
+		// Outer rings only: a hole does not set the grain of the parcel.
+		for (const auto &p : multiPolygonCached())
+			longestIn(p.outer(), bestLen, bestAng);
+	} else if (isWay) {
+		longestIn(polygonCached().outer(), bestLen, bestAng);
+	}
+	return bestAng;
+}
+
 double OsmLuaProcessing::Length() {
 	if (isWay && !isRelation) {
 		geom::model::linestring<DegPoint> l;
@@ -585,11 +640,47 @@ const MultiLinestring &OsmLuaProcessing::multiLinestringCached() {
 		// only the linestring path was one-sided. An island's shore is a
 		// shoreline like any other, which is exactly why the ocean keeps its
 		// islands: its line source carries every coastline way, inner or not.
+		// **Ring winding has to be normalised or a fixed offset is a coin
+		// toss.** These ways arrive in whatever order OSM digitised them.
+		// The POLYGON path below runs CorrectGeometry, which fixes
+		// orientation; this linestring path never did, so closed rings came
+		// out roughly half one way and half the other.
+		//
+		// Measured before the fix, counting signed areas in water_outline:
+		// the pond at Derby 4 ccw / 3 cw, Derwent Water 37 / 32, Rutland
+		// Water 13 / 15. A style that offsets its shore ticks by a constant
+		// therefore put half of them on the LAND side, and it read as a bug
+		// in whichever lake you happened to look at.
+		//
+		// Outer rings are forced counter-clockwise and inner rings
+		// clockwise, which is the OGC convention and, more to the point,
+		// means one rule -- "ticks sit on the water side" -- produces one
+		// sign for a shore and the opposite sign for an island, which is
+		// exactly what it should.
+		auto ringSignedArea = [](const Linestring &ls) {
+			double a = 0.0;
+			for (std::size_t i = 0; i + 1 < ls.size(); i++)
+				a += ls[i].x() * ls[i + 1].y() - ls[i + 1].x() * ls[i].y();
+			return a / 2.0;
+		};
+		auto orientRings = [&](MultiLinestring &mls, bool wantCcw) {
+			for (auto &ls : mls) {
+				if (ls.size() < 4) continue;
+				const bool closed = (ls.front().x() == ls.back().x() &&
+				                     ls.front().y() == ls.back().y());
+				if (!closed) continue;          // an open line has no inside
+				if ((ringSignedArea(ls) > 0.0) != wantCcw)
+					std::reverse(ls.begin(), ls.end());
+			}
+		};
+
 		multiLinestringCache = osmStore.wayListMultiLinestring(
 			outerWayVecPtr->cbegin(), outerWayVecPtr->cend());
+		orientRings(multiLinestringCache, true);
 		if (innerWayVecPtr != nullptr && !innerWayVecPtr->empty()) {
 			MultiLinestring inner = osmStore.wayListMultiLinestring(
 				innerWayVecPtr->cbegin(), innerWayVecPtr->cend());
+			orientRings(inner, false);
 			multiLinestringCache.insert(multiLinestringCache.end(),
 				inner.begin(), inner.end());
 		}

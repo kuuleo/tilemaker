@@ -690,6 +690,29 @@ end
 
 -- Process way tags
 
+-- **Pick the hatch sprite that agrees with the parcel's own edge.**
+--
+-- A fill-pattern cannot be rotated, so the angle has to BE the sprite. The
+-- six available angles are fixed by the tiling rule (a pattern only wraps if
+-- the slope is a simple rational), so this snaps the measured edge bearing to
+-- the nearest one we can actually draw.
+--
+-- EdgeAngle() is ours -- tilemaker's lua API has no vertex access, so it was
+-- added in src/osm_lua_processing.cpp. It returns -1 when there is no ring to
+-- measure, and the caller then falls back to the id-hashed bucket, so a
+-- parcel always gets SOME angle.
+local HATCH_ANGLES = { 0.0, 26.6, 63.4, 90.0, 116.6, 153.4 }
+function hatchBucket(a)
+	if a == nil or a < 0 then return nil end
+	local best, bi = 1e9, nil
+	for i = 1, #HATCH_ANGLES do
+		local d = math.abs(a - HATCH_ANGLES[i])
+		if d > 90 then d = 180 - d end
+		if d < best then best = d; bi = i - 1 end
+	end
+	return bi
+end
+
 function way_function()
 	local route = Find("route")
 	local highway = Find("highway")
@@ -1278,6 +1301,8 @@ function way_function()
 		-- from the one beside it.
 		Layer("building", true)
 		SetBuildingHeightAttributes()
+		local b_ha = hatchBucket(EdgeAngle())
+		if b_ha ~= nil then Attribute("ha", tostring(b_ha)) end
 		SetMinZoomByArea()
 
 		-- Buildings reached the style carrying render_height and
@@ -1452,6 +1477,15 @@ function way_function()
 		local lc_id = tonumber(Id())
 		if lc_id then
 			Attribute("hb", tostring(math.fmod(lc_id, 6)))
+		end
+		-- The angle of the parcel's longest edge, snapped to a drawable
+		-- bucket. This is what lets a field's rows run parallel to the
+		-- field instead of to a global grid.
+		local lc_ha = hatchBucket(EdgeAngle())
+		if lc_ha ~= nil then
+			Attribute("ha", tostring(lc_ha))
+		elseif lc_id then
+			Attribute("ha", tostring(math.fmod(lc_id, 6)))
 		end
 		if l == "wetland" then
 			Attribute("subclass", Find("wetland"))
