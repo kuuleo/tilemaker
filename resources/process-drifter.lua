@@ -1242,7 +1242,25 @@ function way_function()
 
 	-- Set 'building' and associated
 	if building ~= "" then
-		Layer("building")
+		-- **true = AREA.** is_area defaults to false, so this wrote the
+		-- ring as a LINE. Measured over Derby before the fix: building 202
+		-- lines and 0 polygons, landcover 669, landuse 296, park 40 -- not
+		-- one polygon among them. Same one-word fault already found and
+		-- fixed on water.
+		--
+		-- Nothing can be FILLED without a polygon, which is why woodland is
+		-- drawn as scattered symbols along an outline rather than a texture
+		-- inside a shape. Interior rings are lost too: a clearing in a wood
+		-- and a courtyard in a building, exactly as lake islands were.
+		--
+		-- Buildings merely LOOKED right because MapLibre fills a closed
+		-- LineString, which hid the fault behind a correct-looking render.
+		--
+		-- combine_below is deliberately NOT set on these layers: a field
+		-- boundary is REAL, unlike the tile-grid seams in water, and the
+		-- engraved reference works precisely because each parcel differs
+		-- from the one beside it.
+		Layer("building", true)
 		SetBuildingHeightAttributes()
 		SetMinZoomByArea()
 
@@ -1390,9 +1408,35 @@ function way_function()
 		l = leisure
 	end
 	if landcoverKeys[l] then
-		Layer("landcover")
+		-- **true = AREA.** is_area defaults to false, so this wrote the
+		-- ring as a LINE. Measured over Derby before the fix: building 202
+		-- lines and 0 polygons, landcover 669, landuse 296, park 40 -- not
+		-- one polygon among them. Same one-word fault already found and
+		-- fixed on water.
+		--
+		-- Nothing can be FILLED without a polygon, which is why woodland is
+		-- drawn as scattered symbols along an outline rather than a texture
+		-- inside a shape. Interior rings are lost too: a clearing in a wood
+		-- and a courtyard in a building, exactly as lake islands were.
+		--
+		-- Buildings merely LOOKED right because MapLibre fills a closed
+		-- LineString, which hid the fault behind a correct-looking render.
+		--
+		-- combine_below is deliberately NOT set on these layers: a field
+		-- boundary is REAL, unlike the tile-grid seams in water, and the
+		-- engraved reference works precisely because each parcel differs
+		-- from the one beside it.
+		Layer("landcover", true)
 		SetMinZoomByArea()
 		Attribute("class", landcoverKeys[l])
+		-- Hatch bucket, as buildings use. A texture that is uniform across
+		-- a whole county is the wallpaper failure; one that differs between
+		-- touching parcels is engraving. Hashed from the OSM id so the same
+		-- parcel gets the same bucket in every tile it straddles.
+		local lc_id = tonumber(Id())
+		if lc_id then
+			Attribute("hb", tostring(math.fmod(lc_id, 6)))
+		end
 		if l == "wetland" then
 			Attribute("subclass", Find("wetland"))
 		else
@@ -1409,7 +1453,7 @@ function way_function()
 			l = tourism
 		end
 		if landuseKeys[l] then
-			Layer("landuse")
+			Layer("landuse", true)
 			Attribute("class", l)
 
 			-- This uses your new logic with the ZRES13 "safety valve"
@@ -1427,12 +1471,12 @@ function way_function()
 	-- Parks
 	-- **** name?
 	if boundary == "national_park" then
-		Layer("park")
+		Layer("park", true)
 		Attribute("class", boundary)
 		SetNameAttributes()
 		SetMultilingualNames()
 	elseif leisure == "nature_reserve" then
-		Layer("park")
+		Layer("park", true)
 		Attribute("class", leisure)
 		SetNameAttributes()
 		SetMultilingualNames()
