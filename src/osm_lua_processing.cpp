@@ -623,6 +623,29 @@ const Linestring &OsmLuaProcessing::linestringCached() {
 	if (!linestringInited) {
 		linestringInited = true;
 		linestringCache = osmStore.llListLinestring(llVecPtr->cbegin(),llVecPtr->cend());
+
+		// **The simple-way path needs the same orientation fix as the
+		// relation path, and this is where most lakes actually arrive.**
+		// Patching only wayListMultiLinestring took Derwent Water from 54%
+		// to 83% agreement and left the pond at Derby on 57% -- because a
+		// lake mapped as ONE closed way never touches that function.
+		//
+		// A way that closes on itself is a ring and has an inside; forcing
+		// it counter-clockwise matches the outer rings coming off the
+		// relation path, so one rule -- "ticks sit on the water side" --
+		// finally produces one sign everywhere. An open way is left alone:
+		// it has no inside, and reversing it would only flip which end is
+		// the start.
+		if (linestringCache.size() >= 4 &&
+		    linestringCache.front().x() == linestringCache.back().x() &&
+		    linestringCache.front().y() == linestringCache.back().y()) {
+			double a = 0.0;
+			for (std::size_t i = 0; i + 1 < linestringCache.size(); i++)
+				a += linestringCache[i].x() * linestringCache[i + 1].y()
+				   - linestringCache[i + 1].x() * linestringCache[i].y();
+			if (a < 0.0)
+				std::reverse(linestringCache.begin(), linestringCache.end());
+		}
 	}
 	return linestringCache;
 }
