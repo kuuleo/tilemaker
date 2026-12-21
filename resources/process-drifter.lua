@@ -942,7 +942,23 @@ function way_function()
 
 			-- Below zoom 7, only emit shield features for numbered non-ramp motorways
 			local write_name = true
-			if minzoom < 7 and (highway ~= "motorway" or ramp or ref == "") then
+			-- **Trunk was excluded by its own importance.** This read
+			-- `highway ~= "motorway"`, and trunk is given minzoom 6 BECAUSE it
+			-- is a major road -- so `minzoom < 7` held, the motorway test
+			-- failed, and no name/ref feature was ever written for a trunk
+			-- road at any zoom.
+			--
+			-- Measured across every tile in Britain before the fix: gb-trunk 0
+			-- at z7, z8, z9 and z10, against ~25,000 gb-primary. Not rare.
+			-- Absent.
+			--
+			-- gb-trunk is the GREEN primary-route plate, so the entire class
+			-- of sign Google and Apple paint green -- A52, A6, A453, A6514,
+			-- A60, A46 -- was dropped before it reached a tile, and the map
+			-- read as though every British A-road were non-primary. The
+			-- sprites were there all along.
+			if minzoom < 7 and ((highway ~= "motorway" and highway ~= "trunk")
+			                    or ramp or ref == "") then
 				write_name = false
 			end
 
