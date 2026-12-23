@@ -1509,10 +1509,48 @@ function way_function()
 			-- This uses your new logic with the ZRES13 "safety valve"
 			SetMinZoomByArea()
 
-			-- Special logic for residential (prevents grey "noise" at low zooms)
+			-- **The residential floor is gone, deliberately.**
+			--
+			-- This pinned residential to z12 regardless of size, which left
+			-- a measured hole: over London, 62 polygons at z8, ZERO at z9,
+			-- z10 and z11, then 4382 at z12. A city was therefore roads on
+			-- blank cream at exactly the zoom someone looking at a city
+			-- sits at, and then suddenly had ground.
+			--
+			-- It came in with the baseline config on 2026-12-09 and its
+			-- comment said it prevented grey "noise" at low zooms. That was
+			-- true of a flat grey fill. It is not true of what we draw now:
+			-- `world-urban` is a pale tone that FADES as buildings arrive,
+			-- and the noise it was guarding against is the thing we want --
+			-- London, Croydon, Watford and the Medway towns reading as
+			-- masses.
+			--
+			-- SetMinZoomByArea() above already gates by size, and that rule
+			-- guarantees nothing smaller than 2x2 px at any zoom. So the
+			-- override was doing a job the area rule already does, with a
+			-- blunter instrument.
+			--
+			-- Floor kept at 9 rather than removed outright: below that a
+			-- suburb is a speck, and the country view has its own treatment.
 			if l == "residential" then
-				-- This forces residential to wait until at least zoom 12
-				MinZoom(12)
+				MinZoom(9)
+			end
+
+			-- Hatch keys, so towns can be DRAWN rather than tinted.
+			-- `ha` is the parcel's own longest-edge bearing snapped to one
+			-- of the six drawable angles; `hb` is a stable hash for shade.
+			-- Without them every town hatches at one angle, which is
+			-- wallpaper -- the failure the whole ground-cover scheme exists
+			-- to avoid. Same two lines landcover already carries.
+			local lu_id = tonumber(Id())
+			if lu_id then
+				Attribute("hb", tostring(math.fmod(lu_id, 6)))
+			end
+			local lu_ha = hatchBucket(EdgeAngle())
+			if lu_ha ~= nil then
+				Attribute("ha", tostring(lu_ha))
+			elseif lu_id then
+				Attribute("ha", tostring(math.fmod(lu_id, 6)))
 			end
 			write_name = true
 		end
