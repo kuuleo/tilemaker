@@ -122,6 +122,7 @@
     "landuse": {
       "minzoom": 4,
       "maxzoom": 14,
+      "combine_below": 12,
       "simplify_below": 13,
       "simplify_level": 0.0003,
       "simplify_algorithm": "visvalingam"

@@ -1542,15 +1542,30 @@ function way_function()
 			-- Without them every town hatches at one angle, which is
 			-- wallpaper -- the failure the whole ground-cover scheme exists
 			-- to avoid. Same two lines landcover already carries.
+			-- **Written from z12 only, because combine_below merges on
+			-- IDENTICAL attributes.** A per-parcel angle and shade would
+			-- make every estate unique and block every merge, which is the
+			-- opposite of what is wanted below z12: there a town is one
+			-- mass, and fifty estates with their own edges is detail nobody
+			-- can resolve and a tile nobody wants to download.
+			--
+			-- Measured before this: 17352 residential polygons in the z9
+			-- tiles over London, to draw what reads as a single tone -- and
+			-- z9 255/170, the densest tile in the country, failed to write
+			-- at all.
+			--
+			-- Same error as shipping every residential street at z5. The
+			-- hatch keys still arrive at z12+, where parcels are resolvable
+			-- and the angle is worth having.
 			local lu_id = tonumber(Id())
 			if lu_id then
-				Attribute("hb", tostring(math.fmod(lu_id, 6)))
+				Attribute("hb", tostring(math.fmod(lu_id, 6)), 12)
 			end
 			local lu_ha = hatchBucket(EdgeAngle())
 			if lu_ha ~= nil then
-				Attribute("ha", tostring(lu_ha))
+				Attribute("ha", tostring(lu_ha), 12)
 			elseif lu_id then
-				Attribute("ha", tostring(math.fmod(lu_id, 6)))
+				Attribute("ha", tostring(math.fmod(lu_id, 6)), 12)
 			end
 			write_name = true
 		end
