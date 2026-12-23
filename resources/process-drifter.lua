@@ -1557,15 +1557,31 @@ function way_function()
 			-- Same error as shipping every residential street at z5. The
 			-- hatch keys still arrive at z12+, where parcels are resolvable
 			-- and the angle is worth having.
+			-- **hb at EVERY zoom, on purpose.** combine_below merges
+			-- features with identical attributes, so this is the knob that
+			-- decides how many masses a town collapses into.
+			--
+			--   no hb below z12   -> one polygon, one angle, and a town is
+			--                        an unremarkable horizontal slab
+			--   hb below z12      -> SIX masses, six angles, six shades
+			--
+			-- Six is still a ~3000x reduction on the 17352 residential
+			-- polygons that were going into one z9 tile over London, so the
+			-- performance win survives intact -- and the contrast between
+			-- touching masses is the thing that makes the ground read as
+			-- drawn rather than tinted.
 			local lu_id = tonumber(Id())
 			if lu_id then
-				Attribute("hb", tostring(math.fmod(lu_id, 6)), 12)
+				Attribute("hb", tostring(math.fmod(lu_id, 6)))
 			end
+			-- ha stays z12+: a measured edge bearing belongs to a parcel,
+			-- and below z12 the parcels are merged into masses whose
+			-- outline nobody drew. The style coalesces ha -> hb, so the
+			-- merged masses use their hb angle and the individual parcels
+			-- above z12 use their own edge.
 			local lu_ha = hatchBucket(EdgeAngle())
 			if lu_ha ~= nil then
 				Attribute("ha", tostring(lu_ha), 12)
-			elseif lu_id then
-				Attribute("ha", tostring(math.fmod(lu_id, 6)), 12)
 			end
 			write_name = true
 		end
