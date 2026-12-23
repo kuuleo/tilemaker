@@ -1509,32 +1509,25 @@ function way_function()
 			-- This uses your new logic with the ZRES13 "safety valve"
 			SetMinZoomByArea()
 
-			-- **The residential floor is gone, deliberately.**
+			-- **No residential override at all.** SetMinZoomByArea() above
+			-- already decides this, and decides it better: the area rule
+			-- guarantees nothing smaller than 2x2 px at any zoom, which is
+			-- exactly the "no grey noise at low zoom" job the old
+			-- MinZoom(12) was doing with a blunter instrument.
 			--
-			-- This pinned residential to z12 regardless of size, which left
-			-- a measured hole: over London, 62 polygons at z8, ZERO at z9,
-			-- z10 and z11, then 4382 at z12. A city was therefore roads on
-			-- blank cream at exactly the zoom someone looking at a city
-			-- sits at, and then suddenly had ground.
+			-- MinZoom() SETS the value -- it calls setMinZoom() -- so any
+			-- override here replaces the area decision in BOTH directions.
+			-- MinZoom(9) would have pushed a 40 km2 conurbation from z6 out
+			-- to z9, losing it from the country view, while dragging
+			-- 0.01 km2 slivers five zooms early, in their thousands. That
+			-- is the tile bloat we are trying to remove, created rather
+			-- than fixed.
 			--
-			-- It came in with the baseline config on 2026-12-09 and its
-			-- comment said it prevented grey "noise" at low zooms. That was
-			-- true of a flat grey fill. It is not true of what we draw now:
-			-- `world-urban` is a pale tone that FADES as buildings arrive,
-			-- and the noise it was guarding against is the thing we want --
-			-- London, Croydon, Watford and the Medway towns reading as
-			-- masses.
-			--
-			-- SetMinZoomByArea() above already gates by size, and that rule
-			-- guarantees nothing smaller than 2x2 px at any zoom. So the
-			-- override was doing a job the area rule already does, with a
-			-- blunter instrument.
-			--
-			-- Floor kept at 9 rather than removed outright: below that a
-			-- suburb is a speck, and the country view has its own treatment.
-			if l == "residential" then
-				MinZoom(9)
-			end
+			-- What the ladder gives residential, unaided:
+			--   z6  > 23.9 km2    conurbations
+			--   z8  >  1.50       towns
+			--   z9  >  0.374      substantial suburbs
+			--   z12 >  0.006      individual estates
 
 			-- Hatch keys, so towns can be DRAWN rather than tinted.
 			-- `ha` is the parcel's own longest-edge bearing snapped to one
