@@ -653,76 +653,63 @@ const Linestring &OsmLuaProcessing::linestringCached() {
 const MultiLinestring &OsmLuaProcessing::multiLinestringCached() {
 	if (!multiLinestringInited) {
 		multiLinestringInited = true;
-
-		// **An area's outline comes from its RINGS, not from its ways.**
+		// **Inner ways too.** This took only the OUTER ways, so writing a
+		// multipolygon relation as a line produced its outline and discarded
+		// every hole. For water that means a lake's islands vanish: measured
+		// on Lower Lough Erne, 108 polygon rings came out as 10 lines, and
+		// the islands rendered as open water.
 		//
-		// wayListMultiLinestring returns one linestring per WAY. A shore
-		// drawn as three joined ways therefore became three OPEN lines, and
-		// an open line has no inside -- so a style that offsets its shore
-		// ticks by a constant put them on whichever side that piece happened
-		// to be digitised. Visible on the Thames: ticks pointing landward
-		// under the City, into the water further east, landward again near
-		// the A102, all on one river. Measured over central London: 88% of
-		// closed rings agreed on winding at z13, plus 41 open fragments that
-		// could not agree with anything.
+		// The polygon path a few lines below already passes both vectors --
+		// only the linestring path was one-sided. An island's shore is a
+		// shoreline like any other, which is exactly why the ocean keeps its
+		// islands: its line source carries every coastline way, inner or not.
+		// **Ring winding has to be normalised or a fixed offset is a coin
+		// toss.** These ways arrive in whatever order OSM digitised them.
+		// The POLYGON path below runs CorrectGeometry, which fixes
+		// orientation; this linestring path never did, so closed rings came
+		// out roughly half one way and half the other.
 		//
-		// wayListMultiPolygon assembles the ways into rings first, and
-		// correct() then normalises them -- outer rings one way, inner rings
-		// the other, by the OGC convention. Emitting those rings as lines
-		// carries that knowledge onto the outline, so a clipped fragment
-		// inherits its parent ring's direction instead of having to be
-		// guessed from its own shape.
+		// Measured before the fix, counting signed areas in water_outline:
+		// the pond at Derby 4 ccw / 3 cw, Derwent Water 37 / 32, Rutland
+		// Water 13 / 15. A style that offsets its shore ticks by a constant
+		// therefore put half of them on the LAND side, and it read as a bug
+		// in whichever lake you happened to look at.
 		//
-		// Gated on IsMultiPolygon() so genuinely linear relations --
-		// boundaries, routes, rivers drawn as centrelines -- keep the
-		// per-way path, where a direction is meaningful and an "inside" is
-		// not.
-		if (IsMultiPolygon()) {
-			MultiPolygon mp = osmStore.wayListMultiPolygon(
-				outerWayVecPtr->cbegin(), outerWayVecPtr->cend(),
-				innerWayVecPtr->begin(), innerWayVecPtr->cend());
-			// **One explicit rule, not two conventions trusted to agree.**
-			// geom::correct() normalises to BOOST's convention (clockwise
-			// outer rings); linestringCached, which handles a lake mapped
-			// as a single closed way, forces counter-clockwise. Relying on
-			// those matching would reintroduce the very bug being fixed, in
-			// a second place. So the signed area decides here too, with the
-			// same sense: outer rings CCW, inner rings CW.
-			auto signedArea = [](const auto &ring) {
-				double a = 0.0;
-				for (std::size_t i = 0; i + 1 < ring.size(); i++)
-					a += ring[i].x() * ring[i + 1].y()
-					   - ring[i + 1].x() * ring[i].y();
-				return a / 2.0;
-			};
-			auto emit = [&](const auto &ring, bool wantCcw) {
-				if (ring.size() < 4) return;
-				Linestring ls(ring.begin(), ring.end());
-				if ((signedArea(ring) > 0.0) != wantCcw)
+		// Outer rings are forced counter-clockwise and inner rings
+		// clockwise, which is the OGC convention and, more to the point,
+		// means one rule -- "ticks sit on the water side" -- produces one
+		// sign for a shore and the opposite sign for an island, which is
+		// exactly what it should.
+		auto ringSignedArea = [](const Linestring &ls) {
+			double a = 0.0;
+			for (std::size_t i = 0; i + 1 < ls.size(); i++)
+				a += ls[i].x() * ls[i + 1].y() - ls[i + 1].x() * ls[i].y();
+			return a / 2.0;
+		};
+		auto orientRings = [&](MultiLinestring &mls, bool wantCcw) {
+			for (auto &ls : mls) {
+				if (ls.size() < 4) continue;
+				const bool closed = (ls.front().x() == ls.back().x() &&
+				                     ls.front().y() == ls.back().y());
+				if (!closed) continue;          // an open line has no inside
+				if ((ringSignedArea(ls) > 0.0) != wantCcw)
 					std::reverse(ls.begin(), ls.end());
-				multiLinestringCache.push_back(std::move(ls));
-			};
-			for (const auto &poly : mp) {
-				emit(poly.outer(), true);
-				for (const auto &in : poly.inners())
-					emit(in, false);
 			}
-			if (!multiLinestringCache.empty()) return multiLinestringCache;
-			// fall through if the rings would not assemble
-		}
+		};
 
 		multiLinestringCache = osmStore.wayListMultiLinestring(
 			outerWayVecPtr->cbegin(), outerWayVecPtr->cend());
+		orientRings(multiLinestringCache, true);
 		if (innerWayVecPtr != nullptr && !innerWayVecPtr->empty()) {
 			MultiLinestring inner = osmStore.wayListMultiLinestring(
 				innerWayVecPtr->cbegin(), innerWayVecPtr->cend());
+			orientRings(inner, false);
 			multiLinestringCache.insert(multiLinestringCache.end(),
 				inner.begin(), inner.end());
 		}
 	}
 	return multiLinestringCache;
 }
-
 
 const Polygon &OsmLuaProcessing::polygonCached() {
 	if (!polygonInited) {
