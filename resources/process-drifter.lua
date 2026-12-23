@@ -1581,7 +1581,7 @@ function way_function()
 			-- above z12 use their own edge.
 			local lu_ha = hatchBucket(EdgeAngle())
 			if lu_ha ~= nil then
-				Attribute("ha", tostring(lu_ha), 12)
+				Attribute("ha", tostring(lu_ha))
 			end
 			write_name = true
 		end
