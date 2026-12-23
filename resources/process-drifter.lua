@@ -1529,40 +1529,22 @@ function way_function()
 			--   z9  >  0.374      substantial suburbs
 			--   z12 >  0.006      individual estates
 
-			-- Hatch keys, so towns can be DRAWN rather than tinted.
-			-- `ha` is the parcel's own longest-edge bearing snapped to one
-			-- of the six drawable angles; `hb` is a stable hash for shade.
-			-- Without them every town hatches at one angle, which is
-			-- wallpaper -- the failure the whole ground-cover scheme exists
-			-- to avoid. Same two lines landcover already carries.
-			-- **Written from z12 only, because combine_below merges on
-			-- IDENTICAL attributes.** A per-parcel angle and shade would
-			-- make every estate unique and block every merge, which is the
-			-- opposite of what is wanted below z12: there a town is one
-			-- mass, and fifty estates with their own edges is detail nobody
-			-- can resolve and a tile nobody wants to download.
+			-- Hatch keys. `ha` is the parcel's own longest-edge bearing
+			-- snapped to one of the six drawable angles; `hb` is a stable
+			-- hash of the id. Without them every town hatches at one angle,
+			-- which is wallpaper -- the failure the whole ground-cover
+			-- scheme exists to avoid.
 			--
-			-- Measured before this: 17352 residential polygons in the z9
-			-- tiles over London, to draw what reads as a single tone -- and
-			-- z9 255/170, the densest tile in the country, failed to write
-			-- at all.
-			--
-			-- Same error as shipping every residential street at z5. The
-			-- hatch keys still arrive at z12+, where parcels are resolvable
-			-- and the angle is worth having.
-			-- **hb at EVERY zoom, on purpose.** combine_below merges
-			-- features with identical attributes, so this is the knob that
-			-- decides how many masses a town collapses into.
-			--
-			--   no hb below z12   -> one polygon, one angle, and a town is
-			--                        an unremarkable horizontal slab
-			--   hb below z12      -> SIX masses, six angles, six shades
-			--
-			-- Six is still a ~3000x reduction on the 17352 residential
-			-- polygons that were going into one z9 tile over London, so the
-			-- performance win survives intact -- and the contrast between
-			-- touching masses is the thing that makes the ground read as
-			-- drawn rather than tinted.
+			-- Both are written at EVERY zoom, and that is what decides how
+			-- far the merge goes: combine_polygons_below groups features
+			-- whose whole attribute set matches, so (class, hb, ha) yields
+			-- up to 36 groups per tile rather than one. Measured before any
+			-- of this: 17352 separate residential polygons went into a
+			-- single z9 tile over London -- and that tile, 255/170, failed
+			-- to write at all. 36 is a ~480x cut that still leaves plenty
+			-- of neighbouring masses to contrast against, which is the
+			-- thing that makes ground read as drawn rather than tinted.
+
 			local lu_id = tonumber(Id())
 			if lu_id then
 				Attribute("hb", tostring(math.fmod(lu_id, 6)))
