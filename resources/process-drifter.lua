@@ -1604,7 +1604,31 @@ function attribute_function(attr, layer)
 	elseif attr["featurecla"] == "Antarctic Ice Shelf" then
 		return { subclass = "ice_shelf" }
 	elseif attr["featurecla"] == "Urban area" then
-		return { class = "residential" }
+		-- **Natural Earth urban areas, given a hatch angle and shade.**
+		--
+		-- This layer exists for a real reason and is part of the upstream
+		-- OpenMapTiles profile: below about z9 OSM landuse coverage is
+		-- wildly uneven worldwide, and Natural Earth is often the only
+		-- urban data there is. Britain has good OSM coverage so it looks
+		-- redundant here; removing it would be a Britain-shaped decision
+		-- on a planet-shaped map.
+		--
+		-- But it carried no id and no geometry, so every feature fell
+		-- through the style's coalesce to bucket 0. Measured around London
+		-- at z8: ONE angle covered 92.9% of the shaded area, which is why
+		-- the whole city hatched horizontally.
+		--
+		-- area_sqkm is already in the shapefile -- 11878 urban areas, each
+		-- with its own value -- so it is a stable per-feature number to
+		-- hash. Two different multipliers so the angle and the shade do
+		-- not move together.
+		local a = tonumber(attr["area_sqkm"]) or 0
+		local scaled = math.floor(a * 100)
+		return {
+			class = "residential",
+			ha = tostring(math.fmod(scaled, 6)),
+			hb = tostring(math.fmod(math.floor(a * 37), 6))
+		}
 	else
 		return { class = "ocean" }
 	end

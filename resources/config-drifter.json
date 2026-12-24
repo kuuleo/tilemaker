@@ -132,7 +132,8 @@
       "maxzoom": 8,
       "source": "/landcover/ne_10m_urban_areas/ne_10m_urban_areas.shp",
       "source_columns": [
-        "featurecla"
+        "featurecla",
+        "area_sqkm"
       ],
       "simplify_below": 7,
       "simplify_level": 0.0003,
