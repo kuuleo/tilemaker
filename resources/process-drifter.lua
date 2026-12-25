@@ -690,29 +690,6 @@ end
 
 -- Process way tags
 
--- **Pick the hatch sprite that agrees with the parcel's own edge.**
---
--- A fill-pattern cannot be rotated, so the angle has to BE the sprite. The
--- six available angles are fixed by the tiling rule (a pattern only wraps if
--- the slope is a simple rational), so this snaps the measured edge bearing to
--- the nearest one we can actually draw.
---
--- EdgeAngle() is ours -- tilemaker's lua API has no vertex access, so it was
--- added in src/osm_lua_processing.cpp. It returns -1 when there is no ring to
--- measure, and the caller then falls back to the id-hashed bucket, so a
--- parcel always gets SOME angle.
-local HATCH_ANGLES = { 0.0, 26.6, 63.4, 90.0, 116.6, 153.4 }
-function hatchBucket(a)
-	if a == nil or a < 0 then return nil end
-	local best, bi = 1e9, nil
-	for i = 1, #HATCH_ANGLES do
-		local d = math.abs(a - HATCH_ANGLES[i])
-		if d > 90 then d = 180 - d end
-		if d < best then best = d; bi = i - 1 end
-	end
-	return bi
-end
-
 function way_function()
 	local route = Find("route")
 	local highway = Find("highway")
@@ -1301,8 +1278,6 @@ function way_function()
 		-- from the one beside it.
 		Layer("building", true)
 		SetBuildingHeightAttributes()
-		local b_ha = hatchBucket(EdgeAngle())
-		if b_ha ~= nil then Attribute("ha", tostring(b_ha)) end
 		SetMinZoomByArea()
 
 		-- Buildings reached the style carrying render_height and
@@ -1344,6 +1319,7 @@ function way_function()
 		local oid = tonumber(Id())
 		if oid then
 			Attribute("hb", tostring(math.fmod(oid, 6)))
+			Attribute("hc", tostring(math.fmod(math.floor(oid / 6), 6)))
 		end
 	end
 
@@ -1474,18 +1450,15 @@ function way_function()
 		-- a whole county is the wallpaper failure; one that differs between
 		-- touching parcels is engraving. Hashed from the OSM id so the same
 		-- parcel gets the same bucket in every tile it straddles.
+		-- `hc` is a SECOND hash of the same id, and it exists so the angle and
+		-- the shade stop moving together. `hb` drives both otherwise, which
+		-- collapses 36 combinations to 6: every parcel of a given grey would
+		-- always be ruled at the same angle. Dividing by 6 before the modulo
+		-- takes a different slice of the id, so the two are independent.
 		local lc_id = tonumber(Id())
 		if lc_id then
 			Attribute("hb", tostring(math.fmod(lc_id, 6)))
-		end
-		-- The angle of the parcel's longest edge, snapped to a drawable
-		-- bucket. This is what lets a field's rows run parallel to the
-		-- field instead of to a global grid.
-		local lc_ha = hatchBucket(EdgeAngle())
-		if lc_ha ~= nil then
-			Attribute("ha", tostring(lc_ha))
-		elseif lc_id then
-			Attribute("ha", tostring(math.fmod(lc_id, 6)))
+			Attribute("hc", tostring(math.fmod(math.floor(lc_id / 6), 6)))
 		end
 		if l == "wetland" then
 			Attribute("subclass", Find("wetland"))
@@ -1529,34 +1502,28 @@ function way_function()
 			--   z9  >  0.374      substantial suburbs
 			--   z12 >  0.006      individual estates
 
-			-- Hatch keys. `ha` is the parcel's own longest-edge bearing
-			-- snapped to one of the six drawable angles; `hb` is a stable
-			-- hash of the id. Without them every town hatches at one angle,
-			-- which is wallpaper -- the failure the whole ground-cover
-			-- scheme exists to avoid.
+			-- The hatch key: a stable hash of the OSM id, 0-5. It picks
+			-- both the angle and the shade, so touching parcels differ --
+			-- without it every town hatches identically, which is the
+			-- wallpaper failure the whole ground-cover scheme exists to
+			-- avoid.
 			--
-			-- Both are written at EVERY zoom, and that is what decides how
-			-- far the merge goes: combine_polygons_below groups features
-			-- whose whole attribute set matches, so (class, hb, ha) yields
-			-- up to 36 groups per tile rather than one. Measured before any
-			-- of this: 17352 separate residential polygons went into a
-			-- single z9 tile over London -- and that tile, 255/170, failed
-			-- to write at all. 36 is a ~480x cut that still leaves plenty
-			-- of neighbouring masses to contrast against, which is the
-			-- thing that makes ground read as drawn rather than tinted.
+			-- It is written at EVERY zoom, and that is what decides how far
+			-- the merge goes: combine_polygons_below groups features whose
+			-- whole attribute set matches, so (class, hb) yields 6 groups
+			-- per tile rather than one. Measured before any of this: 17352
+			-- separate residential polygons went into a single z9 tile over
+			-- London -- and that tile, 255/170, failed to write at all.
+			--
+			-- A measured edge angle was tried here and removed: it never
+			-- produced hatch that follows a parcel's boundary, and it cost
+			-- a ring walk per feature plus a second attribute that split
+			-- the merge six ways further. See the commit for the numbers.
 
 			local lu_id = tonumber(Id())
 			if lu_id then
 				Attribute("hb", tostring(math.fmod(lu_id, 6)))
-			end
-			-- ha stays z12+: a measured edge bearing belongs to a parcel,
-			-- and below z12 the parcels are merged into masses whose
-			-- outline nobody drew. The style coalesces ha -> hb, so the
-			-- merged masses use their hb angle and the individual parcels
-			-- above z12 use their own edge.
-			local lu_ha = hatchBucket(EdgeAngle())
-			if lu_ha ~= nil then
-				Attribute("ha", tostring(lu_ha))
+				Attribute("hc", tostring(math.fmod(math.floor(lu_id / 6), 6)))
 			end
 			write_name = true
 		end
@@ -1623,11 +1590,10 @@ function attribute_function(attr, layer)
 		-- hash. Two different multipliers so the angle and the shade do
 		-- not move together.
 		local a = tonumber(attr["area_sqkm"]) or 0
-		local scaled = math.floor(a * 100)
 		return {
 			class = "residential",
-			ha = tostring(math.fmod(scaled, 6)),
-			hb = tostring(math.fmod(math.floor(a * 37), 6))
+			hb = tostring(math.fmod(math.floor(a * 37), 6)),
+			hc = tostring(math.fmod(math.floor(a * 101), 6))
 		}
 	else
 		return { class = "ocean" }
