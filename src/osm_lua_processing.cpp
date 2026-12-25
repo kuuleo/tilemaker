@@ -673,9 +673,25 @@ const MultiLinestring &OsmLuaProcessing::multiLinestringCached() {
 		// with Area() and with the polygon write, so mutating it would reach
 		// further than this function. The signed area is read instead and the
 		// COPY is reversed, which is all the direction we need.
+		// **Only if the polygon is ALREADY built.** The first version of this
+		// tested IsMultiPolygon() alone and called multiPolygonCached(),
+		// which does not just READ the assembly -- it performs it when the
+		// flag is unset. So every multipolygon relation written as a line
+		// without also being written as a polygon got a full ring assembly
+		// it had never needed, during relation processing. The build was
+		// OOM-killed at block 150/160, 9m54 in. That is the same death as
+		// b6dd3ed, reached by a different route, and the lesson is the same
+		// one twice: this function must never CAUSE an assembly, only reuse
+		// one.
+		//
+		// multiPolygonInited is the honest test. process-drifter.lua writes
+		// Layer("water", true) immediately before Layer("water_outline",
+		// false) in the same branch, so for water the flag is already set
+		// and the rings are free. Everything else keeps the per-way path,
+		// which is what it had before any of this.
 		bool fromRings = false;
-		if (IsMultiPolygon()) {
-			const MultiPolygon &mp = multiPolygonCached();
+		if (IsMultiPolygon() && multiPolygonInited) {
+			const MultiPolygon &mp = multiPolygonCache;
 			auto emitRing = [&](const auto &ring, bool wantCcw) {
 				if (ring.size() < 4) return;
 				double a = 0.0;
