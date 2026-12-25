@@ -51,11 +51,17 @@
     },
     "transportation_name_detail": {
       "minzoom": 12,
-      "maxzoom": 14
+      "maxzoom": 14,
+      "simplify_below": 14,
+      "simplify_level": 0.0003,
+      "simplify_algorithm": "visvalingam"
     },
     "transportation_name_mid": {
       "minzoom": 7,
-      "maxzoom": 14
+      "maxzoom": 14,
+      "simplify_below": 14,
+      "simplify_level": 0.0005,
+      "simplify_algorithm": "visvalingam"
     },
     "building": {
       "minzoom": 13,
