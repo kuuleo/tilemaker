@@ -723,9 +723,26 @@ const MultiLinestring &OsmLuaProcessing::multiLinestringCached() {
 					std::reverse(ls.begin(), ls.end());
 				multiLinestringCache.push_back(std::move(ls));
 			};
+			// **The sign here is empirical, and the measurement is the
+			// reason.** Both this path and linestringCached ask for the
+			// same thing -- signed area >= 0 -- and yet the two arrive in
+			// the tile wound OPPOSITELY: measured over seven BW tiles,
+			// ways came out 17 negative / 1 positive while relations came
+			// out 27 positive / 7 negative. Each path is self-consistent;
+			// they just disagree with each other, so one constant
+			// line-offset puts half the ticks in the water and half on the
+			// land. That is the whole bug, and it is why it looked random.
+			//
+			// Something between this cache and the written tile treats the
+			// two differently. Rather than reason about it a fourth time,
+			// the convention here is inverted to MATCH the way path, which
+			// is the larger and more consistent of the two (94%), and the
+			// result is measured. If the pair then agree and the ticks sit
+			// on the LAND, the remaining fix is one character in the
+			// style's line-offset, which needs no build at all.
 			for (const auto &poly : mp) {
-				emitRing(poly.outer(), true);
-				for (const auto &in : poly.inners()) emitRing(in, false);
+				emitRing(poly.outer(), false);
+				for (const auto &in : poly.inners()) emitRing(in, true);
 			}
 			fromRings = !multiLinestringCache.empty();
 		}
