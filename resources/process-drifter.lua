@@ -1121,6 +1121,34 @@ function way_function()
 					Attribute("network_osm", net_osm)
 				end
 
+				-- **Which country this road is in -- the one shield fact the
+				-- style cannot work out for itself.**
+				--
+				-- A ref alone does not carry it: "A 8" is a German autobahn
+				-- and "A38" a British primary, "D 8" is Croatian and matches
+				-- nothing we test for. Measured over Croatia, 48333 major
+				-- roads carried 429 network tags between them -- under 1% --
+				-- so the OSM evidence is far too thin to lean on, and the
+				-- ref-prefix guesses put Guam and North Carolina shields on
+				-- Croatian roads.
+				--
+				-- Recorded, never interpreted here. Once the country is in
+				-- the tiles, every shield decision becomes a style edit
+				-- rather than a planet rebuild.
+				--
+				-- **Gated deliberately.** FindCovering runs the feature
+				-- through an R-tree and then an intersection test against a
+				-- country polygon, and country outlines are not small. Most
+				-- ways have no ref and need no shield, so this asks only
+				-- when we would otherwise be guessing -- tens of thousands
+				-- of calls instead of millions.
+				if net_osm == "" and ref ~= "" then
+					local cc = FindCovering("countries")
+					if cc and #cc > 0 and cc[1] ~= "" then
+						Attribute("country", cc[1])
+					end
+				end
+
 				if h ~= highway then
 					Attribute("subclass", highway)
 				end

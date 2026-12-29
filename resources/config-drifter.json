@@ -133,6 +133,16 @@
       "simplify_level": 0.0003,
       "simplify_algorithm": "visvalingam"
     },
+    "countries": {
+      "minzoom": 0,
+      "maxzoom": 0,
+      "source": "/boundaries/ne_110m_admin_0_countries.shp",
+      "source_columns": [
+        "ISO_A2"
+      ],
+      "index": true,
+      "index_column": "ISO_A2"
+    },
     "urban_areas": {
       "minzoom": 4,
       "maxzoom": 8,
