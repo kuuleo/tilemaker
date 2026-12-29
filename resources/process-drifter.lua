@@ -194,11 +194,39 @@ function node_function(node)
 			mz = 13
 		end
 
+		-- **rank was only ever set for COUNTRIES**, by population, and
+		-- every other place type fell through with rank = nil. Measured in
+		-- the Croatia tiles: 89 villages at z10, every one of them
+		-- rank=None -- which makes `symbol-sort-key` resolve to the same
+		-- coalesce default for all of them, so which label survives a
+		-- collision is arbitrary. That is why 100 village names could wipe
+		-- out every script water name on screen.
+		--
+		-- A band per place type, nudged by population so a large village
+		-- can outrank a small town. Lower is more important.
+		if rank == nil then
+			local band = ({ city = 4, town = 6, village = 8, suburb = 9,
+			                hamlet = 10, neighbourhood = 11,
+			                locality = 12, state = 3 })[place]
+			if band then
+				if pop >= 100000 then band = band - 2
+				elseif pop >= 20000 then band = band - 1 end
+				if band < 1 then band = 1 end
+				rank = band
+			end
+		end
+
 		Layer("place")
 		Attribute("class", place)
 		MinZoom(mz)
 		if rank then
 			AttributeNumeric("rank", rank)
+		end
+		-- The raw fact alongside the derived band, so the style can sort on
+		-- population directly if the bands turn out wrong -- without another
+		-- build. OSM carries it unevenly, hence the band as well.
+		if pop > 0 then
+			AttributeNumeric("population", pop)
 		end
 		if place == "country" then
 			Attribute("iso_a2", Find("ISO3166-1:alpha2"))
