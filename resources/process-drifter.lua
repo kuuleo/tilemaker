@@ -922,6 +922,23 @@ function way_function()
 			local ref = Find("ref")
 			local net = Find("network")
 
+			-- **Keep the EVIDENCE, not only the conclusion.** Everything
+			-- below turns `net` into a sprite family name -- gb-trunk,
+			-- us_interstate, road -- which is a styling decision frozen
+			-- into the tiles. When Germany turned out to draw US
+			-- escutcheons, fixing it meant rebuilding the planet.
+			--
+			-- `network_osm` carries the raw OSM value through untouched, so
+			-- the style can reinterpret it without a build. It costs almost
+			-- nothing: MVT dictionary-encodes keys and values, so a few
+			-- hundred distinct network strings are stored once each and
+			-- every feature carries a small index into them.
+			--
+			-- The derived `network` stays exactly as it is, because the
+			-- style reads it today. This is additive on purpose -- nothing
+			-- breaks on the day, and the migration can happen in JSON.
+			local net_osm = net
+
 			-- Check parent route=road relations if the way itself has no network tag
 			if net == "" then
 				while true do
@@ -932,6 +949,7 @@ function way_function()
 					local rel_net = FindInRelation("network")
 					if rel_net ~= "" then
 						net = rel_net
+						net_osm = rel_net
 						if ref == "" then
 							ref = FindInRelation("ref")
 						end
@@ -957,6 +975,20 @@ function way_function()
 			-- A60, A46 -- was dropped before it reached a tile, and the map
 			-- read as though every British A-road were non-primary. The
 			-- sprites were there all along.
+			--
+			-- **The z7 cut is DELIBERATE and was re-examined on 2026-12-28,
+			-- before the planet build.** It is a PRESENCE decision, which
+			-- makes it one of the few things here that a style edit cannot
+			-- undo: a feature that is never written cannot be revealed
+			-- later, only hidden. So it was worth looking at rather than
+			-- inheriting.
+			--
+			-- Kept as is. At z6-7 the screen holds a whole country, and
+			-- motorway-and-trunk-only is roughly what Google and Apple
+			-- draw at that scale; adding primary roads there is the shield
+			-- flood we spent 2026-12-23 removing, not a gap. `ramp` goes
+			-- because a slip road's ref is its parent's, and `ref == ""`
+			-- goes because a shield with nothing in it is not a shield.
 			if minzoom < 7 and ((highway ~= "motorway" and highway ~= "trunk")
 			                    or ramp or ref == "") then
 				write_name = false
@@ -1081,6 +1113,13 @@ function way_function()
 				end
 
 				Attribute("network", net)
+
+				-- The raw OSM value, untouched by any of the above. Written
+				-- only when it exists, so roads with no network tag at all
+				-- cost nothing. See the note where net_osm is set.
+				if net_osm ~= "" then
+					Attribute("network_osm", net_osm)
+				end
 
 				if h ~= highway then
 					Attribute("subclass", highway)
@@ -1341,10 +1380,31 @@ function way_function()
 		if Find("covered") == "yes" or not isClosed then
 			return
 		end
+		-- **A river was only a river here if it carried a `waterway` tag,
+		-- and that tagging is DEAD.** `waterway=riverbank` was deprecated
+		-- in favour of `natural=water` + `water=river`, which carries no
+		-- waterway tag at all and so fell through to "lake".
+		--
+		-- Measured over Baden-Wuerttemberg: 66717 natural=water features,
+		-- of which 251 carry a waterway tag and 3811 are water=river. So
+		-- waterway=riverbank appears ZERO times there and every river in
+		-- the state was classed as a lake. Any style rule filtering
+		-- class=river has been dead wherever modern tagging is used, which
+		-- by now is nearly everywhere.
+		--
+		-- water=oxbow stays a lake deliberately: a cut-off meander is
+		-- standing water -- river-shaped, not flowing. pond (18260), basin
+		-- (5530) and reservoir (2016) are standing too, and the 28042 with
+		-- no water=* subtag keep the existing default.
+		--
+		-- The accepted values match OpenMapTiles' own schema, so this is
+		-- the convention rather than our invention.
 		local class = "lake"
+		local waterKind = Find("water")
 		if natural == "bay" then
 			class = "ocean"
-		elseif waterway ~= "" then
+		elseif waterway ~= "" or waterKind == "river" or waterKind == "canal"
+		       or waterKind == "stream" or waterKind == "ditch" then
 			class = "river"
 		end
 		if class == "lake" and Find("wikidata") == "Q192770" then
