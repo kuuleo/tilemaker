@@ -1,6 +1,5 @@
 /*! \file */ 
 #include "tile_worker.h"
-#include <algorithm>   // std::reverse, for the ring-winding fix below
 #include <fstream>
 #include <boost/filesystem.hpp>
 #include <vtzero/builder.hpp>
@@ -226,59 +225,6 @@ void writeMultiPolygon(
 			current = simplify(current, simplifyLevel/bbox.xscale);
 		}
 		geom::remove_spikes(current);
-
-		// **Simplification REVERSES ring winding, and nothing put it
-		// back.** MVT 2.1 requires exterior rings clockwise in tile space
-		// and interiors counter-clockwise; the un-simplified path satisfies
-		// that, so a style can offset a stroke by a constant and land on
-		// the same side of every ring. Below a layer's simplify_below it
-		// did not.
-		//
-		// Measured on the Croatia build over the river Kupa, outer rings of
-		// non-ocean water, by zoom:
-		//
-		//     z9  81 positive / 0 negative     simplified
-		//     z10 81 / 0                       simplified
-		//     z11 41 / 0                       simplified
-		//     z12  0 / 13                      NOT simplified
-		//     z13  0 / 6
-		//     z14  0 / 3
-		//
-		// 100% consistent within each band and exactly inverted across
-		// simplify_below: 12 -- which on the map is shore ticks pointing
-		// landward up to z11 and flipping waterward at z12. Ku spotted the
-		// flip by eye before the numbers were taken.
-		//
-		// correct() repairs the self-intersections that simplifying a
-		// sliver -- a river polygon a few units wide -- can introduce.
-		//
-		// **It does NOT fix the winding, and that was tried first.** Boost's
-		// notion of "correct" for model::polygon<Point> is positive-shoelace
-		// exteriors in these coordinates, so the simplified rings were
-		// already correct by the only standard it knows, and a build with
-		// correct() alone produced numbers identical to the ones above.
-		// The branch that WORKS is the one Boost would call wrong.
-		geom::correct(current);
-
-		// So match the working branch by sign, measured rather than
-		// reasoned. The un-simplified path reaches writeRing with negative
-		// exteriors and positive interiors; this makes the simplified path
-		// leave by the same door, which is all that the constant
-		// line-offset in the style needs.
-		auto shoelace = [](const Ring &r) {
-			double a = 0.0;
-			for (std::size_t i = 0; i + 1 < r.size(); i++)
-				a += r[i].x() * r[i + 1].y() - r[i + 1].x() * r[i].y();
-			return a / 2.0;
-		};
-		for (auto &p : current) {
-			Ring &outer = geom::exterior_ring(p);
-			if (outer.size() >= 4 && shoelace(outer) > 0.0)
-				std::reverse(outer.begin(), outer.end());
-			for (Ring &inner : geom::interior_rings(p))
-				if (inner.size() >= 4 && shoelace(inner) < 0.0)
-					std::reverse(inner.begin(), inner.end());
-		}
 	}
 	if (geom::is_empty(current))
 		return;
