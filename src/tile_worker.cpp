@@ -1,5 +1,8 @@
 /*! \file */ 
 #include "tile_worker.h"
+#include <atomic>   // TEMPORARY probe
+#include <algorithm>   // TEMPORARY probe
+#include <iostream>   // TEMPORARY probe
 #include <fstream>
 #include <boost/filesystem.hpp>
 #include <vtzero/builder.hpp>
@@ -218,6 +221,34 @@ void writeMultiPolygon(
 	const MultiPolygon& mp
 ) {
 	MultiPolygon current = bbox.scaleGeometry(mp);
+
+	// **TEMPORARY PROBE. Remove once it has answered.**
+	//
+	// Two attempts at correcting ring winding here produced byte-identical
+	// output -- geom::correct(), then an explicit std::reverse of every
+	// exterior ring. Both should have been impossible to fail, because:
+	// this is the only polygon write path, simplifyLevel is above zero at
+	// z9-z11 for the water layer by its own config, and the image ID
+	// changed on every rebuild so the code compiled.
+	//
+	// Those cannot all be true. This says which one is not, by making the
+	// code report rather than be reasoned about.
+	auto probeArea = [](const Ring &r) {
+		double a = 0.0;
+		for (std::size_t i = 0; i + 1 < r.size(); i++)
+			a += r[i].x() * r[i + 1].y() - r[i + 1].x() * r[i].y();
+		return a / 2.0;
+	};
+	static std::atomic<long> probeSeen{0};
+	const bool probe = (++probeSeen % 2000) == 0;
+	if (probe && !current.empty()) {
+		std::cerr << "[poly] z=" << zoom
+		          << " simplifyLevel=" << simplifyLevel
+		          << " parts=" << current.size()
+		          << " outerArea=" << probeArea(geom::exterior_ring(current.front()))
+		          << std::endl;
+	}
+
 	if (simplifyLevel>0) {
 		if (simplifyAlgo == LayerDef::VISVALINGAM) {
 			current = simplifyVis(current, simplifyLevel/bbox.xscale);
@@ -225,6 +256,20 @@ void writeMultiPolygon(
 			current = simplify(current, simplifyLevel/bbox.xscale);
 		}
 		geom::remove_spikes(current);
+
+		// Reversal re-applied, purely so the probe can report whether it
+		// takes effect. Reverted again once answered.
+		for (auto &p : current) {
+			Ring &outer = geom::exterior_ring(p);
+			if (outer.size() >= 4 && probeArea(outer) > 0.0)
+				std::reverse(outer.begin(), outer.end());
+		}
+
+		if (probe && !current.empty()) {
+			std::cerr << "[poly]   AFTER simplify+reverse: outerArea="
+			          << probeArea(geom::exterior_ring(current.front()))
+			          << std::endl;
+		}
 	}
 	if (geom::is_empty(current))
 		return;
