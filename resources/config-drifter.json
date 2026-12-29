@@ -136,7 +136,7 @@
     "countries": {
       "minzoom": 0,
       "maxzoom": 0,
-      "source": "/boundaries/ne_110m_admin_0_countries.shp",
+      "source": "/landcover/boundaries/ne_50m_admin_0_countries.shp",
       "source_columns": [
         "ISO_A2"
       ],

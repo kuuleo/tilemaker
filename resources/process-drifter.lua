@@ -1018,36 +1018,52 @@ function way_function()
 				Attribute("class", h)
 
 				if net ~= "" then
-					-- Keep US/CA/CN/MX/etc. with underscores (for shield_<net>_<len>), use hyphens for European/intl sprites
+					-- **One separator, and it is the HYPHEN.** This used to
+					-- send US/CA/CN/MX networks through a second branch that
+					-- converted to underscores -- "for shield_<net>_<len>",
+					-- an older sprite naming scheme. The sprites were
+					-- regenerated with hyphens and this was never updated.
+					--
+					-- Measured against the live sheet before the North
+					-- America build: the style knows 42 US families, 8
+					-- Canadian and 1 Mexican, every one of them hyphenated,
+					-- and ZERO families anywhere using an underscore. So
+					-- every American road the profile classified fell
+					-- through to the generic escutcheon -- which is the
+					-- shield we have been calling a "US fallback" all along,
+					-- while the real US shields sat unused in the sheet.
+					--
+					-- us-interstate and us-highway are the two whose OSM
+					-- names are abbreviations: network=US:I and US:US.
 					local lower_net = net:lower()
-					if lower_net:match("^(us|ca|cn|mx|kr|in|id|nz|tw|pk|co|ec|nl|pe|ve)[:%-]") then
-						net = lower_net:gsub("[:%-]", "_")
-						if net == "us_i" then
-							net = "us_interstate"
-						elseif net == "us_us" then
-							net = "us_highway"
-						end
-					else
-						net = lower_net:gsub("[:_]", "-")
-						if net == "uk-motorway" then
-							net = "gb-motorway"
-						end
-						if net == "uk-trunk" then
-							net = "gb-trunk"
-						end
-						if net == "uk-primary" then
-							net = "gb-primary"
-						end
+					net = lower_net:gsub("[:_]", "-")
+					if net == "us-i" then
+						net = "us-interstate"
+					elseif net == "us-us" then
+						net = "us-highway"
+					elseif net == "uk-motorway" then
+						net = "gb-motorway"
+					elseif net == "uk-trunk" then
+						net = "gb-trunk"
+					elseif net == "uk-primary" then
+						net = "gb-primary"
 					end
 				else
 					-- Infer network from ref prefix when neither way nor relation has a network tag
+					-- Hyphens, to match the sprite families -- see the note above.
 					if ref:match("^I[ %-]") then
-						net = "us_interstate"
+						net = "us-interstate"
 					elseif ref:match("^US[ %-]") then
-						net = "us_highway"
+						net = "us-highway"
 					elseif ref:match("^[A-Z][A-Z][ %-]%d") then
+						-- **A two-letter prefix is only a US state INSIDE the
+						-- US.** Croatia's "NC-..." refs were read as North
+						-- Carolina by this line. Now that `country` is
+						-- recorded, the style can refuse a us- family outside
+						-- the US; until it does, this stays a guess and is
+						-- the main reason the country attribute exists.
 						local state = ref:sub(1, 2):lower()
-						net = "us_" .. state
+						net = "us-" .. state
 					elseif ref:match("^E[ %-]?%d") then
 						net = "e-road"
 					elseif ref:match("^M%d") and highway == "motorway" then
@@ -1155,7 +1171,11 @@ function way_function()
 
 				if ref ~= "" then
 					local clean_ref = ref
-					if net:match("^us_") then
+					-- Hyphen, not underscore -- this matched nothing after the
+					-- separator was unified, which would have left "I 95" and
+					-- "US 101" with their letters inside a shield sized for
+					-- two digits.
+					if net:match("^us%-") then
 						clean_ref = ref:gsub("^[A-Z]+[ %-]+", "")
 					end
 					Attribute("ref", clean_ref)
