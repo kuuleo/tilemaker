@@ -225,6 +225,35 @@ void writeMultiPolygon(
 			current = simplify(current, simplifyLevel/bbox.xscale);
 		}
 		geom::remove_spikes(current);
+
+		// **Simplification REVERSES ring winding, and nothing put it
+		// back.** MVT 2.1 requires exterior rings clockwise in tile space
+		// and interiors counter-clockwise; the un-simplified path satisfies
+		// that, so a style can offset a stroke by a constant and land on
+		// the same side of every ring. Below a layer's simplify_below it
+		// did not.
+		//
+		// Measured on the Croatia build over the river Kupa, outer rings of
+		// non-ocean water, by zoom:
+		//
+		//     z9  81 positive / 0 negative     simplified
+		//     z10 81 / 0                       simplified
+		//     z11 41 / 0                       simplified
+		//     z12  0 / 13                      NOT simplified
+		//     z13  0 / 6
+		//     z14  0 / 3
+		//
+		// 100% consistent within each band and exactly inverted across
+		// simplify_below: 12 -- which on the map is shore ticks pointing
+		// landward up to z11 and flipping waterward at z12. Ku spotted the
+		// flip by eye before the numbers were taken.
+		//
+		// correct() restores Boost's convention, which is what the
+		// un-simplified path already carries into writeRing, so both
+		// branches now leave by the same door. It also repairs the
+		// self-intersections that simplifying a sliver -- a river polygon
+		// a few units wide -- can introduce.
+		geom::correct(current);
 	}
 	if (geom::is_empty(current))
 		return;
