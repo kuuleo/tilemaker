@@ -257,12 +257,33 @@ void writeMultiPolygon(
 		}
 		geom::remove_spikes(current);
 
-		// Reversal re-applied, purely so the probe can report whether it
-		// takes effect. Reverted again once answered.
+		// **simplifyVis REVERSES the ring, and the writer reverses again.**
+		// Read straight off the probe rather than reasoned about, after
+		// three attempts that reasoned and were wrong:
+		//
+		//   z13  enters +134890, no simplify -> NEGATIVE in the tile  (right)
+		//   z11  enters  +69122, simplified  -> POSITIVE in the tile  (wrong)
+		//
+		// So the write path flips the sign on the way out. The
+		// un-simplified branch therefore needs to ARRIVE positive, and it
+		// does. simplifyVis makes it negative, the writer flips it back to
+		// positive, and the shore ticks land on the wrong side below
+		// simplify_below.
+		//
+		// The earlier attempts tested `> 0.0` and never fired, because
+		// simplification had already made it negative -- which is exactly
+		// why the output came back byte-identical three times.
+		//
+		// Force exteriors POSITIVE so the writer's flip lands them negative,
+		// matching the branch whose ticks are correct. Interiors take the
+		// opposite sign for the same reason.
 		for (auto &p : current) {
 			Ring &outer = geom::exterior_ring(p);
-			if (outer.size() >= 4 && probeArea(outer) > 0.0)
+			if (outer.size() >= 4 && probeArea(outer) < 0.0)
 				std::reverse(outer.begin(), outer.end());
+			for (Ring &inner : geom::interior_rings(p))
+				if (inner.size() >= 4 && probeArea(inner) > 0.0)
+					std::reverse(inner.begin(), inner.end());
 		}
 
 		if (probe && !current.empty()) {
