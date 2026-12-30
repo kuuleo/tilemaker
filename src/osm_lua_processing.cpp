@@ -1,6 +1,5 @@
 #include <cmath>
 #include <algorithm>
-#include <atomic>      // TEMPORARY: the outline-path counters below
 #include <iostream>
 
 #include "osm_lua_processing.h"
@@ -690,24 +689,16 @@ const MultiLinestring &OsmLuaProcessing::multiLinestringCached() {
 		// false) in the same branch, so for water the flag is already set
 		// and the rings are free. Everything else keeps the per-way path,
 		// which is what it had before any of this.
-		// **TEMPORARY instrumentation, to be removed once it has answered.**
-		// This fix has now been written twice and been wrong about the
-		// mechanism both times, and the outer-ring agreement is unmoved --
-		// 55% in Britain and 70% in Baden-Wuerttemberg, before and after.
-		// Two explanations remain and they need opposite repairs, so the
-		// next move is a measurement rather than a third guess:
+		// **ANSWERED, 2026-12-29.** Two rewrites of this gate were wrong
+		// about the mechanism, so it was instrumented rather than guessed
+		// at a third time, and the counters reported rings > 0: the gate
+		// is RIGHT and the winding is set here. Something downstream was
+		// undoing it -- simplifyVis reverses the ring and the writer
+		// reverses again -- which tile_worker.cpp now corrects after
+		// simplification.
 		//
-		//   rings == 0   the gate is wrong; multiPolygonInited is not set
-		//                when this runs, so the per-way fallback does all
-		//                the work and nothing written here matters
-		//   rings  > 0   the gate is right and the winding IS being set,
-		//                so something downstream undoes it -- most likely
-		//                the clip at tile-write, or an inverted sign
-		//
-		// Atomic because the way path runs across threads; printed every
-		// 50000 features so it neither floods the log nor costs time.
-		static std::atomic<long> ringPathCount{0};
-		static std::atomic<long> wayPathCount{0};
+		// The instrumentation is gone; `git log -S ringPathCount` has it,
+		// and docs/instrumenting-tilemaker.md has the technique.
 
 		bool fromRings = false;
 		if (IsMultiPolygon() && multiPolygonInited) {
@@ -746,19 +737,6 @@ const MultiLinestring &OsmLuaProcessing::multiLinestringCached() {
 					inner.begin(), inner.end());
 			}
 		}
-
-		// TEMPORARY -- see the note above. Remove once it has answered.
-		// Every 500, not 50000: Baden-Wuerttemberg is the six-minute test
-		// fixture and holds only 973 water relations, so a larger stride
-		// would print nothing and the run would answer neither question.
-		if (fromRings) ++ringPathCount; else ++wayPathCount;
-		const long seen = ringPathCount.load() + wayPathCount.load();
-		if ((seen % 500) == 0)
-			std::cerr << "[outline] rings=" << ringPathCount.load()
-			          << " ways=" << wayPathCount.load()
-			          << " isMP=" << (IsMultiPolygon() ? 1 : 0)
-			          << " mpInited=" << (multiPolygonInited ? 1 : 0)
-			          << std::endl;
 	}
 	return multiLinestringCache;
 }
