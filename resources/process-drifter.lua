@@ -1198,14 +1198,44 @@ function way_function()
 				end
 
 				if ref ~= "" then
+					-- **The sprite is chosen by ref_length, so the ref has to
+					-- be the thing that will be DRAWN.** Measured 2026-12-29
+					-- across four North American tiles: 235 of 483 refs --
+					-- 49% -- could not match any sprite, because ref_length
+					-- counted the raw OSM string. The style then asked for
+					-- `us-highway_14`, the sheet holds _1.._6 only, no icon
+					-- was found and MapLibre drew the bare text. Half the
+					-- continent's road labels were loose white strings.
+					--
+					-- Every us- family in the sheet carries all six lengths,
+					-- so a ref cleaned to <= 6 always finds a shield.
 					local clean_ref = ref
-					-- Hyphen, not underscore -- this matched nothing after the
-					-- separator was unified, which would have left "I 95" and
-					-- "US 101" with their letters inside a shield sized for
-					-- two digits.
+
+					-- 1. A concurrency is many routes on one way, written
+					--    "33;US 48;US 119". Take the first; the others have
+					--    their own ways elsewhere. Applies to EVERY network,
+					--    because concurrencies are not an American habit --
+					--    "D 920;D 1" is the same shape in France.
+					clean_ref = clean_ref:match("^[^;]+") or clean_ref
+					clean_ref = clean_ref:match("^%s*(.-)%s*$")
+
 					if net:match("^us%-") then
-						clean_ref = ref:gsub("^[A-Z]+[ %-]+", "")
+						-- 2. Hyphen, not underscore -- this matched nothing
+						--    after the separator was unified, which would
+						--    have left "I 95" and "US 101" with their letters
+						--    inside a shield sized for two digits.
+						clean_ref = clean_ref:gsub("^[A-Z]+[ %-]+", "")
+						-- 3. A trailing modifier is not part of the number:
+						--    "66 Hist", "31E Truck", "1 Business". The shield
+						--    has nowhere to put it and it pushed the length
+						--    past six on its own. US networks only, where the
+						--    convention holds.
+						clean_ref = clean_ref:gsub("[ %-]+%a+$", "")
 					end
+
+					-- Never make it worse than the raw value.
+					if clean_ref == "" then clean_ref = ref end
+
 					Attribute("ref", clean_ref)
 					AttributeNumeric("ref_length", clean_ref:len())
 				end
