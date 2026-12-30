@@ -25,3 +25,4 @@ landcover
 # Canonical copies: drifter/tools/preflight/
 preflight.sh
 .preflight-state
+build-image.sh
