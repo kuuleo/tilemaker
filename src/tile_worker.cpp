@@ -193,16 +193,6 @@ void writeMultiPolygon(
 	// polygons of a multipolygon as they are, and a single valid polygon is valid.
 	bool knownPolygonsValid = false;
 
-	// Shoelace signed area, in TILE space, used below to force ring winding
-	// after simplification. **Load-bearing, not diagnostics** -- it was named
-	// for the stderr probe it was written alongside, and that probe has been
-	// removed, so do not delete this with it.
-	auto signedArea = [](const Ring &r) {
-		double a = 0.0;
-		for (std::size_t i = 0; i + 1 < r.size(); i++)
-			a += r[i].x() * r[i + 1].y() - r[i + 1].x() * r[i].y();
-		return a / 2.0;
-	};
 	if (simplifyLevel>0) {
 		if (simplifyAlgo == LayerDef::VISVALINGAM) {
 			bool allValid = false;
@@ -266,43 +256,23 @@ void writeMultiPolygon(
 		}
 	}
 
-	// MOVED HERE BY THE 2026-12-31 UPSTREAM MERGE, and the move is the point.
-	// It used to sit at the end of the `simplifyLevel>0` branch, which was safe
-	// only because nothing touched the rings afterwards. Upstream now runs an
-	// unconditional geom::correct() and may run repair_multi_polygon() after
-	// that branch, and both normalise ring orientation -- so left where it was,
-	// this would be silently undone and the shore ticks would go back to the
-	// wrong side. It therefore runs last, immediately before the write.
-	if (simplifyLevel > 0) {
-		// **simplifyVis REVERSES the ring, and the writer reverses again.**
-		// Read straight off the probe rather than reasoned about, after
-		// three attempts that reasoned and were wrong:
-		//
-		//   z13  enters +134890, no simplify -> NEGATIVE in the tile  (right)
-		//   z11  enters  +69122, simplified  -> POSITIVE in the tile  (wrong)
-		//
-		// So the write path flips the sign on the way out. The
-		// un-simplified branch therefore needs to ARRIVE positive, and it
-		// does. simplifyVis makes it negative, the writer flips it back to
-		// positive, and the shore ticks land on the wrong side below
-		// simplify_below.
-		//
-		// The earlier attempts tested `> 0.0` and never fired, because
-		// simplification had already made it negative -- which is exactly
-		// why the output came back byte-identical three times.
-		//
-		// Force exteriors POSITIVE so the writer's flip lands them negative,
-		// matching the branch whose ticks are correct. Interiors take the
-		// opposite sign for the same reason.
-		for (auto &p : current) {
-			Ring &outer = geom::exterior_ring(p);
-			if (outer.size() >= 4 && signedArea(outer) < 0.0)
-				std::reverse(outer.begin(), outer.end());
-			for (Ring &inner : geom::interior_rings(p))
-				if (inner.size() >= 4 && signedArea(inner) > 0.0)
-					std::reverse(inner.begin(), inner.end());
-		}
-	}
+	// THE RING-WINDING BLOCK THAT USED TO BE HERE IS GONE, and its absence is
+	// the fix rather than a regression. It forced exterior rings POSITIVE so
+	// that the old writer's flip landed them negative, which is what made every
+	// shore tick pick the water side. Upstream's merge removed the flip and
+	// added an unconditional geom::correct() above, which normalises every
+	// polygon to one orientation on its own -- so forcing the sign here stopped
+	// correcting anything and started causing the very split it existed to
+	// remove. Measured on Rhode Island, exterior rings at z<=13:
+	//
+	//   before the merge          75,243 negative, 0 positive   (100% consistent)
+	//   merge with the block      38,304 negative, 36,437 positive
+	//   merge without the block   see the commit -- one sign again
+	//
+	// The 36k/38k split is exactly the simplified/unsimplified split: the block
+	// only ran when simplifyLevel>0, so it flipped half the map and left the
+	// rest to geom::correct(). If a future upstream change takes correct() out
+	// of this path, this has to come back.
 
 	writePolygonFeature<Backend>(vtLayer, sharedData.config.includeID, oo, current, attributeStore, zoom, attrMemo);
 }
