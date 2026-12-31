@@ -131,10 +131,20 @@ int main(const int argc, const char* argv[]) {
 
 	bool hasClippingBox = false;
 	Box clippingBox;
+	// numeric_limits<double>::min() is the smallest POSITIVE double, not the most
+	// negative one -- lowest() is. Seeding a std::max() fold with min() therefore
+	// discards every negative value it is given, so an extract lying entirely west
+	// of Greenwich lost its eastern edge and was clipped out to longitude 0. The
+	// gap filled with ocean: on 2026-12-31 North America built 105 slices of 57M
+	// tiles each, 95% of them the same 75-byte "this tile is all ocean" record,
+	// 472 GB of intermediates, and the merge hung the box for three hours. The
+	// planet and every eastern region were immune because their max longitude is
+	// positive, which is why this hid for so long. Upstream, from 0190fba
+	// "support multiple input files (#701)", 2024-04-02.
 	double minLon=std::numeric_limits<double>::max(),
-				 maxLon=std::numeric_limits<double>::min(),
+				 maxLon=std::numeric_limits<double>::lowest(),
 				 minLat=std::numeric_limits<double>::max(),
-				 maxLat=std::numeric_limits<double>::min();
+				 maxLat=std::numeric_limits<double>::lowest();
 	if (!bboxElements.empty()) {
 		hasClippingBox = true;
 		minLon = bboxElementFromStr(bboxElements.at(0));
