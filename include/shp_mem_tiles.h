@@ -3,13 +3,14 @@
 #define _SHP_MEM_TILES
 
 #include "tile_data.h"
+#include "declutter.h"
 
 extern bool verbose;
 
 class ShpMemTiles : public TileDataSource
 {
 public:
-	ShpMemTiles(size_t threadNum, uint indexZoom);
+	ShpMemTiles(size_t threadNum, uint indexZoom, class Declutter& declutter);
 
 	std::string name() const override { return "shp"; }
 
@@ -25,7 +26,9 @@ public:
 		bool hasName,
 		const std::string& name,
 		uint minzoom,
-		AttributeIndex attrIdx
+		int32_t score,
+		AttributeIndex attrIdx,
+		bool knownValid = false // polygon: caller has checked it is valid
 	);
 
 	std::vector<uint> QueryMatchingGeometries(
@@ -50,6 +53,7 @@ public:
 		geom::envelope(g, box);
 		std::vector<IndexValue> results;
 		f->second.query(geom::index::intersects(box), back_inserter(results));
+		removeDuplicateIds(results);
 		MultiPolygon mp, tmp;
 		for (const auto &it : results) {
 			OutputObject oo = indexedGeometries.at(it.second);
@@ -62,6 +66,11 @@ public:
 	}
 
 private:
+	// A geometry indexed under several boxes (see queryIndexBoxes) can be found
+	// more than once; keeps the first of each, in order.
+	static void removeDuplicateIds(std::vector<IndexValue>& results);
+
+	class Declutter& declutter;
 	std::vector<OutputObject> indexedGeometries;				// prepared boost::geometry objects (from shapefiles)
 	std::map<uint, std::string> indexedGeometryNames;			//  | optional names for each one
 	std::map<std::string, RTree> indices;			// Spatial indices, boost::geometry::index objects for shapefile indices

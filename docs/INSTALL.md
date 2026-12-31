@@ -17,14 +17,14 @@ Then:
 
 Start with:
 
-    sudo apt install build-essential libboost-dev libboost-filesystem-dev libboost-program-options-dev libboost-system-dev lua5.1 liblua5.1-0-dev libshp-dev libsqlite3-dev rapidjson-dev
+    sudo apt install build-essential libboost-dev libboost-filesystem-dev libboost-program-options-dev libboost-system-dev lua5.3 liblua5.3-dev libshp-dev libsqlite3-dev rapidjson-dev
 
 Once you've installed those, then `cd` back to your Tilemaker directory and simply:
 
     make
     sudo make install
 
-If it fails, check that the LIB and INC lines in the Makefile correspond with your system, then try again. The above lines install Lua 5.1, but you can also choose any newer version.
+If it fails, check that the LIB and INC lines in the Makefile correspond with your system, then try again. The above lines install Lua 5.3, but you can also choose any newer version.
 
 ### Fedora
 
@@ -51,6 +51,12 @@ You can optionally use cmake to build:
     cmake ..
     make
     sudo make install
+
+To be able to write [MapLibre Tiles](https://maplibre.org/maplibre-tile-spec/) (MLT), configure with `-DTILEMAKER_WITH_MLT=ON`. This needs cmake 3.25 or later and a C++20 compiler, and downloads the MLT encoder from GitHub during configuration (set `FETCHCONTENT_SOURCE_DIR_MLT` to use a local checkout of maplibre-tile-spec instead):
+
+    cmake -DTILEMAKER_WITH_MLT=ON ..
+
+The Makefile build doesn't include MLT support.
 
 ### Docker
 

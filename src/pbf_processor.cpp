@@ -4,6 +4,7 @@
 
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/post.hpp>
+#include <exception>
 #include <unordered_set>
 
 #include "node_store.h"
@@ -25,6 +26,13 @@ uint64_t phaseProgress = 0;
 // Thread-local so that we can re-use buffers during parsing.
 thread_local PbfReader::PbfReader reader;
 
+// The node stores and usedNodes index directly by node ID, so IDs must be below 2^34
+static void checkNodeID(uint64_t nodeId) {
+	if (nodeId >= (1ULL << 34))
+		throw std::runtime_error("Node ID negative or too large: " + std::to_string(static_cast<int64_t>(nodeId))
+			+ " (renumber the file first, e.g. osmium renumber your-file.osm.pbf -o renumbered.osm.pbf)");
+}
+
 PbfProcessor::PbfProcessor(OSMStore &osmStore)
 	: osmStore(osmStore), compactWarningIssued(false)
 { }
@@ -40,6 +48,7 @@ bool PbfProcessor::ReadNodes(OsmLuaProcessing& output, PbfReader::PrimitiveGroup
 	NodeID lastNodeId = 0;
 	for (auto& node : pg.nodes()) {
 		NodeID nodeId = node.id;
+		checkNodeID(nodeId);
 		if (isCompactStore && lastNodeId != 0 && nodeId != lastNodeId + 1 && !compactWarningIssued.exchange(true)) {
 			std::lock_guard<std::mutex> lock(ioMutex);
 			std::cout << "warning: --compact mode enabled, but PBF has gaps in IDs" << std::endl;
@@ -47,7 +56,7 @@ bool PbfProcessor::ReadNodes(OsmLuaProcessing& output, PbfReader::PrimitiveGroup
 		}
 		lastNodeId = nodeId;
 
-		LatpLon latplon = { int(lat2latp(double(node.lat)/10000000.0)*10000000.0), node.lon };
+		LatpLon latplon = { lat2latpE7(node.lat), node.lon };
 
 		tags.reset();
 		// For tagged nodes, call Lua, then save the OutputObject
@@ -97,7 +106,7 @@ bool PbfProcessor::ReadWays(
 	LatpLonVec llVec;
 	std::vector<NodeID> nodeVec;
 
-	for (PbfReader::Way pbfWay : pg.ways()) {
+	for (const PbfReader::Way& pbfWay : pg.ways()) {
 		tags.reset();
 		readTags(pbfWay, pb, tags);
 
@@ -116,7 +125,7 @@ bool PbfProcessor::ReadWays(
 			for (int k=0; k<pbfWay.lats.size(); k++) {
 				int lat = pbfWay.lats[k];
 				int lon = pbfWay.lons[k];
-				LatpLon ll = { int(lat2latp(double(lat)/10000000.0)*10000000.0), lon };
+				LatpLon ll = { lat2latpE7(lat), lon };
 				llVec.push_back(ll);
 			}
 		} else {
@@ -124,8 +133,23 @@ bool PbfProcessor::ReadWays(
 			nodeVec.reserve(pbfWay.refs.size());
 
 			bool skipToNext = false;
+			bool resolved = false;
 
-			for (int k=0; k<pbfWay.refs.size(); k++) {
+			// Fast path: look up all nodes in one batch. If any node is missing,
+			// fall back to the per-node loop below, which handles that case.
+			const size_t numRefs = pbfWay.refs.size();
+			if (numRefs > 0 && (effectiveShards <= 1 || osmStore.nodes.contains(shard, pbfWay.refs[0]))) {
+				try {
+					llVec.resize(numRefs);
+					osmStore.nodes.at(pbfWay.refs.data(), numRefs, llVec.data());
+					nodeVec.assign(pbfWay.refs.begin(), pbfWay.refs.end());
+					resolved = true;
+				} catch (std::out_of_range &) {
+					llVec.clear();
+				}
+			}
+
+			for (int k=0; !resolved && k<pbfWay.refs.size(); k++) {
 				NodeID nodeId = pbfWay.refs[k];
 
 				if (k == 0 && effectiveShards > 1 && !osmStore.nodes.contains(shard, nodeId)) {
@@ -137,7 +161,11 @@ bool PbfProcessor::ReadWays(
 					llVec.push_back(osmStore.nodes.at(static_cast<NodeID>(nodeId)));
 					nodeVec.push_back(nodeId);
 				} catch (std::out_of_range &err) {
-					if (osmStore.integrity_enforced()) throw err;
+					if (osmStore.integrity_enforced())
+						throw std::runtime_error("Way " + std::to_string(pbfWay.id) + " references node " + std::to_string(nodeId) +
+							", which is not in the input file.\n"
+							"The .osm.pbf was probably clipped without keeping complete ways: rerun with --skip-integrity,\n"
+							"or clip it with osmium extract --strategy=smart.");
 				}
 			}
 
@@ -190,6 +218,7 @@ bool PbfProcessor::ScanWays(OsmLuaProcessing& output, PbfReader::PrimitiveGroup&
 
 		if (osmStore.way_is_used(way.id) || wayKeys.filter(tags)) {
 			for (const auto id : way.refs) {
+				checkNodeID(id);
 				osmStore.usedNodes.set(id);
 			}
 		}
@@ -198,7 +227,7 @@ bool PbfProcessor::ScanWays(OsmLuaProcessing& output, PbfReader::PrimitiveGroup&
 	return true;
 }
 
-bool PbfProcessor::ScanRelations(OsmLuaProcessing& output, PbfReader::PrimitiveGroup& pg, const PbfReader::PrimitiveBlock& pb, const SignificantTags& wayKeys) {
+bool PbfProcessor::ScanRelations(OsmLuaProcessing& output, PbfReader::PrimitiveGroup& pg, const PbfReader::PrimitiveBlock& pb, const SignificantTags& wayKeys, uint64_t& cost) {
 	// Scan relations to see which ways we need to save
 	if (pg.relations().empty())
 		return false;
@@ -207,8 +236,10 @@ bool PbfProcessor::ScanRelations(OsmLuaProcessing& output, PbfReader::PrimitiveG
 
 	int typeKey = findStringPosition(pb, "type");
 	int mpKey   = findStringPosition(pb, "multipolygon");
+	// Member ways of the group's relations, handed to the store in one go
+	std::vector<WayID> usedWays;
 
-	for (PbfReader::Relation pbfRelation : pg.relations()) {
+	for (const PbfReader::Relation& pbfRelation : pg.relations()) {
 		bool isMultiPolygon = relationIsType(pbfRelation, typeKey, mpKey);
 		bool isAccepted = false;
 		WayID relid = static_cast<WayID>(pbfRelation.id);
@@ -224,6 +255,7 @@ bool PbfProcessor::ScanRelations(OsmLuaProcessing& output, PbfReader::PrimitiveG
 		} else {
 			if (!wayKeys.filter(tags))
 				continue;
+			cost = std::max<uint64_t>(cost, pbfRelation.memids.size());
 		}
 		osmStore.usedRelations.set(relid);
 		for (int n=0; n < pbfRelation.memids.size(); n++) {
@@ -231,6 +263,7 @@ bool PbfProcessor::ScanRelations(OsmLuaProcessing& output, PbfReader::PrimitiveG
 
 			if (pbfRelation.types[n] == PbfReader::Relation::MemberType::NODE) {
 				if (isAccepted) {
+					checkNodeID(lastID);
 					const auto& roleView = pb.stringTable[pbfRelation.roles_sid[n]];
 					std::string role(roleView.data(), roleView.size());
 					osmStore.scannedRelations.relation_contains_node(relid, lastID, role);
@@ -246,7 +279,7 @@ bool PbfProcessor::ScanRelations(OsmLuaProcessing& output, PbfReader::PrimitiveG
 				}
 			} else if (pbfRelation.types[n] == PbfReader::Relation::MemberType::WAY) {
 				if (lastID >= pow(2,42)) throw std::runtime_error("Way ID in relation "+std::to_string(relid)+" negative or too large: "+std::to_string(lastID));
-				osmStore.mark_way_used(static_cast<WayID>(lastID));
+				usedWays.push_back(static_cast<WayID>(lastID));
 				if (isAccepted) {
 					const auto& roleView = pb.stringTable[pbfRelation.roles_sid[n]];
 					std::string role(roleView.data(), roleView.size());
@@ -255,6 +288,7 @@ bool PbfProcessor::ScanRelations(OsmLuaProcessing& output, PbfReader::PrimitiveG
 			}
 		}
 	}
+	osmStore.mark_ways_used(usedWays);
 	return true;
 }
 
@@ -265,7 +299,8 @@ bool PbfProcessor::ReadRelations(
 	const BlockMetadata& blockMetadata,
 	const SignificantTags& wayKeys,
 	uint shard,
-	uint effectiveShards
+	uint effectiveShards,
+	int onlyPass
 ) {
 	// ----	Read relations
 	if (pg.relations().empty())
@@ -274,16 +309,34 @@ bool PbfProcessor::ReadRelations(
 	TagMap tags;
 	std::vector<RelationStore::element_t> relations;
 
+	// Passes skip shards with no ways, so the first pass is for the first non-empty shard
+	uint firstWayShard = 0;
+	while (firstWayShard + 1 < effectiveShards && osmStore.ways.shard(firstWayShard).size() == 0)
+		firstWayShard++;
+	auto wayInOtherShard = [&](WayID wayId, uint thisShard) {
+		for (uint s = 0; s < effectiveShards; s++)
+			if (s != thisShard && osmStore.ways.contains(s, wayId))
+				return true;
+		return false;
+	};
+
 	int typeKey = findStringPosition(pb, "type");
 	int mpKey   = findStringPosition(pb, "multipolygon");
 	int boundaryKey = findStringPosition(pb, "boundary");
 	int innerKey= findStringPosition(pb, "inner");
 	int outerKey= findStringPosition(pb, "outer");
-	if (typeKey >-1 && mpKey>-1) {
+	if (typeKey >-1) {
+	// Two passes: first the relations with many member ways (the slow multipolygons), so that a
+	// block read early doesn't start its slowest relation only after all the others
+	const std::size_t heavyMembers = 1000;
+	for (int pass = 0; pass < 2; pass++) {
+		if (onlyPass >= 0 && pass != onlyPass) continue;
 		int j = -1;
-		for (PbfReader::Relation pbfRelation : pg.relations()) {
+		for (const PbfReader::Relation& pbfRelation : pg.relations()) {
 			j++;
 			if (j % blockMetadata.chunks != blockMetadata.chunk)
+				continue;
+			if ((pbfRelation.memids.size() >= heavyMembers) != (pass == 0))
 				continue;
 
 			bool isMultiPolygon = relationIsType(pbfRelation, typeKey, mpKey);
@@ -294,7 +347,11 @@ bool PbfProcessor::ReadRelations(
 			WayVec outerWayVec, innerWayVec;
 			bool isInnerOuter = isBoundary || isMultiPolygon;
 			bool skipToNext = false;
-			bool firstWay = true;
+			// With shards, a relation is read in the pass for the shard of its first member way
+			// that is in the store. Member ways missing from the extract don't decide the shard,
+			// so relations crossing the extract boundary aren't dropped; a relation with no stored
+			// member ways is read in the first pass.
+			bool shardDecided = effectiveShards <= 1;
 			for (int n = 0; n < pbfRelation.memids.size(); n++) {
 				uint64_t lastID = pbfRelation.memids[n];
 				if (pbfRelation.types[n] != PbfReader::Relation::MemberType::WAY) { continue; }
@@ -302,16 +359,18 @@ bool PbfProcessor::ReadRelations(
 				if (role==innerKey || role==outerKey) isInnerOuter=true;
 				WayID wayId = static_cast<WayID>(lastID);
 
-				if (firstWay && effectiveShards > 1 && !osmStore.ways.contains(shard, wayId)) {
-					skipToNext = true;
-					break;
+				if (!shardDecided) {
+					if (osmStore.ways.contains(shard, wayId)) {
+						shardDecided = true;
+					} else if (wayInOtherShard(wayId, shard)) {
+						skipToNext = true;
+						break;
+					}
 				}
-				if (firstWay)
-					firstWay = false;
 				(role == innerKey ? innerWayVec : outerWayVec).push_back(wayId);
 			}
 
-			if (skipToNext)
+			if (skipToNext || (!shardDecided && shard != firstWayShard))
 				continue;
 
 			try {
@@ -339,9 +398,54 @@ bool PbfProcessor::ReadRelations(
 			}
 		}
 	}
+	}
 
 	osmStore.relations_insert_front(relations);
 	return true;
+}
+
+std::shared_ptr<const std::string> PbfProcessor::acquireSharedBlock(std::istream& infile, const BlockMetadata& blockMetadata) {
+	std::unique_lock<std::mutex> lock(sharedBlocksMutex);
+	auto it = sharedBlocks.find(blockMetadata.offset);
+	if (it == sharedBlocks.end()) {
+		// First chunk task to arrive: decompress the block outside the lock.
+		// std::map iterators stay valid while other entries are added/erased,
+		// and this entry can't be erased before we release it.
+		it = sharedBlocks.emplace(blockMetadata.offset, SharedBlock{nullptr, blockMetadata.chunks, false, false}).first;
+		lock.unlock();
+
+		std::shared_ptr<std::string> data;
+		try {
+			data = std::make_shared<std::string>();
+			infile.seekg(blockMetadata.offset);
+			reader.readBlob(blockMetadata.length, infile, *data, true);
+		} catch (...) {
+			lock.lock();
+			it->second.ready = true;
+			it->second.failed = true;
+			sharedBlocksCv.notify_all();
+			throw;
+		}
+
+		lock.lock();
+		it->second.data = data;
+		it->second.ready = true;
+		sharedBlocksCv.notify_all();
+		return it->second.data;
+	}
+
+	SharedBlock& entry = it->second;
+	sharedBlocksCv.wait(lock, [&entry]() { return entry.ready; });
+	if (entry.failed)
+		throw std::runtime_error("failed to read shared PBF block");
+	return entry.data;
+}
+
+void PbfProcessor::releaseSharedBlock(const BlockMetadata& blockMetadata) {
+	std::lock_guard<std::mutex> lock(sharedBlocksMutex);
+	auto it = sharedBlocks.find(blockMetadata.offset);
+	if (it != sharedBlocks.end() && --it->second.remaining == 0)
+		sharedBlocks.erase(it);
 }
 
 // Returns true when block was completely handled, thus could be omited by another phases.
@@ -357,16 +461,35 @@ bool PbfProcessor::ReadBlock(
 	uint effectiveShards
 ) 
 {
-	infile.seekg(blockMetadata.offset);
+	// Subdivided block: decompress once and share the buffer among its chunk tasks.
+	std::shared_ptr<const std::string> sharedBlob;
+	struct SharedBlockReleaser {
+		PbfProcessor* processor;
+		const BlockMetadata* blockMetadata;
+		~SharedBlockReleaser() { if (processor) processor->releaseSharedBlock(*blockMetadata); }
+	} sharedBlockReleaser{nullptr, &blockMetadata};
 
-	protozero::data_view blob = reader.readBlob(blockMetadata.length, infile);
+	protozero::data_view blob;
+	if (blockMetadata.chunks > 1) {
+		sharedBlob = acquireSharedBlock(infile, blockMetadata);
+		sharedBlockReleaser.processor = this;
+		blob = { sharedBlob->data(), sharedBlob->size() };
+	} else {
+		infile.seekg(blockMetadata.offset);
+		blob = reader.readBlob(blockMetadata.length, infile);
+	}
 	PbfReader::PrimitiveBlock& pb = reader.readPrimitiveBlock(blob);
-	if (infile.eof()) {
+	if (!sharedBlob && infile.eof()) {
 		return true;
 	}
 
 	// Keep count of groups read during this phase.
 	std::size_t read_groups = 0;
+
+	// Relations: first the slow ones (many member ways) of all the block's groups, then the rest
+	if (phase == ReadPhase::Relations)
+		for (auto& pg : pb.groups())
+			ReadRelations(output, pg, pb, blockMetadata, wayKeys, shard, effectiveShards, 0);
 
 	int primitiveGroupSize = 0;
 	for (auto& pg : pb.groups()) {
@@ -428,7 +551,13 @@ bool PbfProcessor::ReadBlock(
 
 		if(phase == ReadPhase::RelationScan) {
 			osmStore.ensureUsedWaysInited();
-			bool done = ScanRelations(output, pg, pb, wayKeys);
+			uint64_t cost = 0;
+			bool done = ScanRelations(output, pg, pb, wayKeys, cost);
+			if (cost > 0) {
+				std::lock_guard<std::mutex> lock(relationBlockCostMutex);
+				uint64_t &c = relationBlockCost[blockMetadata.offset];
+				c = std::max(c, cost);
+			}
 			if(done) { 
 				if (ioMutex.try_lock()) {
 					size_t scanProgress = 100*blocksProcessed.load()/blocksToProcess.load();
@@ -454,7 +583,7 @@ bool PbfProcessor::ReadBlock(
 		}
 
 		if(phase == ReadPhase::Relations) {
-			bool done = ReadRelations(output, pg, pb, blockMetadata, wayKeys, shard, effectiveShards);
+			bool done = ReadRelations(output, pg, pb, blockMetadata, wayKeys, shard, effectiveShards, 1);
 			if(done) { 
 				output_progress();
 				++read_groups;
@@ -538,7 +667,7 @@ int PbfProcessor::ReadPbfFile(
 			break;
 		}
 
-		blocks[blocks.size()] = { (long int)infile->tellg(), bh.datasize, true, true, true, 0, 1 };
+		blocks[blocks.size()] = { static_cast<std::streamoff>(infile->tellg()), bh.datasize, true, true, true, 0, 1 };
 		infile->seekg(bh.datasize, std::ios_base::cur);
 	}
 
@@ -643,11 +772,19 @@ int PbfProcessor::ReadPbfFile(
 			// Launch the pool with threadNum threads
 			boost::asio::thread_pool pool(threadNum);
 			std::mutex block_mutex;
+			// First exception thrown by a worker; rethrown here after pool.join()
+			// (an exception escaping a pool thread would call std::terminate)
+			std::exception_ptr workerError;
 
 			// If we're in ReadPhase::Relations and there aren't many blocks left
 			// to read, increase parallelism by letting each thread only process
 			// a portion of the block.
-			if (phase == ReadPhase::Relations && blocks.size() < threadNum * 2) {
+			// With sharded stores this runs once per shard. Subdivided blocks are never
+			// erased (see ReadBlock), so subdivide only once: subdividing them again would
+			// read every relation threadNum times.
+			const bool alreadySubdivided = std::any_of(blocks.begin(), blocks.end(),
+				[](const auto& block) { return block.second.chunks > 1; });
+			if (phase == ReadPhase::Relations && !alreadySubdivided && blocks.size() < threadNum * 2) {
 				std::cout << "only " << blocks.size() << " relation blocks; subdividing for better parallelism" << std::endl;
 				std::map<std::size_t, BlockMetadata> moreBlocks;
 				for (const auto& block : blocks) {
@@ -674,6 +811,7 @@ int PbfProcessor::ReadPbfFile(
 
 			blocksToProcess = filteredBlocks.size();
 			blocksProcessed = 0;
+			phaseProgress = 0;
 
 			// Relations have very non-uniform processing times, so prefer
 			// to process them as granularly as possible.
@@ -685,13 +823,50 @@ int PbfProcessor::ReadPbfFile(
 			if (phase == ReadPhase::Nodes || phase == ReadPhase::Ways)
 				batchSize = (filteredBlocks.size() / (threadNum * 8)) + 1;
 
+			// Relations: the blocks with the largest multipolygons (member ways) first. A few huge
+			// multipolygons (Lake Huron: 19 s) in a late block ran on alone after all others.
+			std::vector<std::pair<std::size_t, BlockMetadata>> ordered(filteredBlocks.begin(), filteredBlocks.end());
+			if (phase == ReadPhase::Relations && !relationBlockCost.empty()) {
+				auto costOf = [&](const BlockMetadata& b) {
+					auto c = relationBlockCost.find(b.offset);
+					return c == relationBlockCost.end() ? uint64_t(0) : c->second;
+				};
+				std::stable_sort(ordered.begin(), ordered.end(), [&](const std::pair<std::size_t, BlockMetadata>& a, const std::pair<std::size_t, BlockMetadata>& b) {
+					return costOf(a.second) > costOf(b.second);
+				});
+			}
+			// Relations: the blocks handed out last (two per thread) are read in 3 parts each, which
+			// different threads take (as for an extract with few blocks, see above). A block takes
+			// ~1 s on a planet, but up to 2.4 s, and how long isn't known before: the last ones ran
+			// on alone for ~0.7 s. Each part parses the whole block again (~0.04 s).
+			if (phase == ReadPhase::Relations && threadNum > 1) {
+				const size_t tailPerThread = 2, parts = 3;
+				const size_t tail = std::min(ordered.size(), (size_t)threadNum * tailPerThread);
+				if (tail > 0 && parts > 1) {
+					std::vector<std::pair<std::size_t, BlockMetadata>> split(ordered.begin(), ordered.end() - tail);
+					for (auto b = ordered.end() - tail; b != ordered.end(); b++) {
+						if (b->second.chunks != 1) { split.push_back(*b); continue; }
+						for (size_t c = 0; c < parts; c++) {
+							auto part = *b;
+							part.second.chunks = parts;
+							part.second.chunk = c;
+							split.push_back(part);
+						}
+					}
+					ordered.swap(split);
+				}
+			}
 			size_t consumed = 0;
-			auto it = filteredBlocks.begin();
-			while(it != filteredBlocks.end()) {
+			auto it = ordered.begin();
+			while(it != ordered.end()) {
 				std::vector<IndexedBlockMetadata> blockRange;
-				blockRange.reserve(batchSize);
-				size_t max = consumed + batchSize;
-				for (; consumed < max && it != filteredBlocks.end(); consumed++) {
+				// Batches shrink towards the end of the phase (each at most a share of what is left),
+				// so that the last ones don't run on alone: 24 blocks each on a planet took seconds
+				const size_t left = ordered.size() - consumed;
+				const size_t thisBatch = std::max<size_t>(1, std::min<size_t>(batchSize, left / (threadNum * 2)));
+				blockRange.reserve(thisBatch);
+				size_t max = consumed + thisBatch;
+				for (; consumed < max && it != ordered.end(); consumed++) {
 					IndexedBlockMetadata ibm;
 					memcpy(&ibm, &it->second, sizeof(BlockMetadata));
 					ibm.index = it->first;
@@ -703,27 +878,42 @@ int PbfProcessor::ReadPbfFile(
 
 			{
 				for(const std::vector<IndexedBlockMetadata>& blockRange: blockRanges) {
-					boost::asio::post(pool, [=, &blockRange, &blocks, &block_mutex, &nodeKeys, &wayKeys]() {
+					boost::asio::post(pool, [=, &blockRange, &blocks, &block_mutex, &workerError, &nodeKeys, &wayKeys]() {
 						if (phase == ReadPhase::Nodes)
 							osmStore.nodes.batchStart();
 						if (phase == ReadPhase::Ways)
 							osmStore.ways.batchStart();
 
-						for (const IndexedBlockMetadata& indexedBlockMetadata: blockRange) {
-							auto infile = generate_stream();
-							auto output = generate_output();
+						try {
+							for (const IndexedBlockMetadata& indexedBlockMetadata: blockRange) {
+								{
+									const std::lock_guard<std::mutex> lock(block_mutex);
+									if (workerError) return;
+								}
+								auto infile = generate_stream();
+								auto output = generate_output();
 
-							if(ReadBlock(*infile, *output, indexedBlockMetadata, nodeKeys, wayKeys, locationsOnWays, phase, shard, effectiveShards)) {
-								const std::lock_guard<std::mutex> lock(block_mutex);
-								blocks.erase(indexedBlockMetadata.index);	
+								if(ReadBlock(*infile, *output, indexedBlockMetadata, nodeKeys, wayKeys, locationsOnWays, phase, shard, effectiveShards)) {
+									const std::lock_guard<std::mutex> lock(block_mutex);
+									blocks.erase(indexedBlockMetadata.index);
+								}
+								blocksProcessed++;
 							}
-							blocksProcessed++;
+						} catch (...) {
+							const std::lock_guard<std::mutex> lock(block_mutex);
+							if (!workerError) workerError = std::current_exception();
 						}
 					});
 				}
 			}
-		
+
 			pool.join();
+			if (workerError) std::rethrow_exception(workerError);
+			{
+				// drop any shared-block entries left over (e.g. re-subdivided blocks) so none outlive this pass/file
+				std::lock_guard<std::mutex> l(sharedBlocksMutex);
+				sharedBlocks.clear();
+			}
 
 #ifdef CLOCK_MONOTONIC
 			clock_gettime(CLOCK_MONOTONIC, &end);
@@ -733,6 +923,7 @@ int PbfProcessor::ReadPbfFile(
 		}
 
 		if(phase == ReadPhase::RelationScan) {
+			osmStore.finalizeUsedWays();
 			auto output = generate_output();
 			output->postScanRelations();
 		}

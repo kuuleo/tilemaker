@@ -22,9 +22,15 @@ void SharedData::writeMBTilesProjectData() {
 	mbtiles.writeMetadata("type", "baselayer");
 	mbtiles.writeMetadata("version", config.projectVersion);
 	mbtiles.writeMetadata("description", config.projectDesc);
-	mbtiles.writeMetadata("format", "pbf");
-	mbtiles.writeMetadata("minzoom", to_string(config.startZoom));
-	mbtiles.writeMetadata("maxzoom", to_string(config.endZoom));
+	mbtiles.writeMetadata("format", config.tileFormat == TileFormat::MLT ? "mlt" : "pbf");
+	uint minzoom = config.startZoom, maxzoom = config.endZoom;
+	if (mergeSqlite) {
+		string existing;
+		if (mbtiles.readMetadata("minzoom", existing)) minzoom = std::min(minzoom, static_cast<uint>(stoul(existing)));
+		if (mbtiles.readMetadata("maxzoom", existing)) maxzoom = std::max(maxzoom, static_cast<uint>(stoul(existing)));
+	}
+	mbtiles.writeMetadata("minzoom", to_string(minzoom));
+	mbtiles.writeMetadata("maxzoom", to_string(maxzoom));
 
 	ostringstream bounds;
 	if (mergeSqlite) {
@@ -47,9 +53,50 @@ void SharedData::writeMBTilesProjectData() {
 	}
 }
 
+// Add the vector_layers of an existing .mbtiles json object to the new one, for --merge:
+// zoom ranges are widened, missing fields and layers are added
+static string mergeVectorLayers(const string &existingJson, const string &newJson) {
+	Document existing, merged;
+	existing.Parse(existingJson.c_str());
+	merged.Parse(newJson.c_str());
+	if (existing.HasParseError() || !existing.IsObject() || !existing.HasMember("vector_layers") || !existing["vector_layers"].IsArray()) return newJson;
+	Document::AllocatorType &allocator = merged.GetAllocator();
+	Value &newLayers = merged["vector_layers"];
+
+	for (auto &oldLayer : existing["vector_layers"].GetArray()) {
+		if (!oldLayer.IsObject() || !oldLayer.HasMember("id") || !oldLayer["id"].IsString()) continue;
+		Value *match = nullptr;
+		for (auto &newLayer : newLayers.GetArray()) {
+			if (newLayer["id"] == oldLayer["id"]) { match = &newLayer; break; }
+		}
+		if (!match) {
+			newLayers.PushBack(Value(oldLayer, allocator), allocator);
+			continue;
+		}
+		if (oldLayer.HasMember("minzoom") && oldLayer["minzoom"].IsUint())
+			(*match)["minzoom"] = std::min((*match)["minzoom"].GetUint(), oldLayer["minzoom"].GetUint());
+		if (oldLayer.HasMember("maxzoom") && oldLayer["maxzoom"].IsUint())
+			(*match)["maxzoom"] = std::max((*match)["maxzoom"].GetUint(), oldLayer["maxzoom"].GetUint());
+		if (oldLayer.HasMember("fields") && oldLayer["fields"].IsObject()) {
+			Value &fields = (*match)["fields"];
+			for (auto &field : oldLayer["fields"].GetObject()) {
+				if (!fields.HasMember(field.name)) fields.AddMember(Value(field.name, allocator), Value(field.value, allocator), allocator);
+			}
+		}
+	}
+
+	StringBuffer buffer;
+	Writer<StringBuffer> writer(buffer);
+	merged.Accept(writer);
+	return string(buffer.GetString(), buffer.GetSize());
+}
+
 void SharedData::writeMBTilesMetadata(rapidjson::Document const &jsonConfig) {
 	// Write mbtiles 1.3+ json object
-	mbtiles.writeMetadata("json", layers.serialiseToJSON());
+	string json = layers.serialiseToJSON();
+	string existingJson;
+	if (mergeSqlite && mbtiles.readMetadata("json", existingJson)) json = mergeVectorLayers(existingJson, json);
+	mbtiles.writeMetadata("json", json);
 
 	// Write user-defined metadata
 	if (jsonConfig["settings"].HasMember("metadata")) {
@@ -77,6 +124,10 @@ void SharedData::writeFileMetadata(rapidjson::Document const &jsonConfig) {
 	if (jsonConfig["settings"].HasMember("filemetadata")) {
 		const rapidjson::Value &md = jsonConfig["settings"]["filemetadata"];
 		document.CopyFrom(md, document.GetAllocator());
+	}
+	// Same attribution as .mbtiles/.pmtiles output, unless filemetadata sets its own
+	if (!document.HasMember("attribution") && jsonConfig["settings"].HasMember("metadata") && jsonConfig["settings"]["metadata"].HasMember("attribution")) {
+		document.AddMember("attribution", rapidjson::Value().SetString(jsonConfig["settings"]["metadata"]["attribution"].GetString(), document.GetAllocator()), document.GetAllocator());
 	}
 
 	rapidjson::Value boundsArray(rapidjson::kArrayType);
@@ -148,6 +199,13 @@ uint LayerDefinition::addLayer(string name, uint minzoom, uint maxzoom,
 		const std::string &indexName,
 		const std::string &writeTo)  {
 
+	// OutputObject stores the layer number in 8 bits
+	if (layers.size() >= 256) {
+		cerr << "ERROR: addLayer(): too many layers (more than 256, counting each write_to layer). "
+		        "Merge sources instead, e.g. shapefiles with ogrmerge.py -single." << endl;
+		exit (EXIT_FAILURE);
+	}
+
 	bool isWriteTo = !writeTo.empty();
 	LayerDef layer = { name, minzoom, maxzoom, simplifyBelow, simplifyLevel, simplifyLength, simplifyRatio, simplifyAlgo,
 		filterBelow, filterArea, sortZOrderAscending, featureLimit, featureLimitBelow, combinePoints, combineLinesBelow, combinePolygonsBelow,
@@ -183,25 +241,33 @@ std::vector<bool> LayerDefinition::getSortOrders() {
 
 Value LayerDefinition::serialiseToJSONValue(rapidjson::Document::AllocatorType &allocator) const {
 	Value layerArray(kArrayType);
-	for (auto it = layers.begin(); it != layers.end(); ++it) {
-		if (it->writeTo) {
-			continue;
+	for (auto lt = layerOrder.begin(); lt != layerOrder.end(); ++lt) {
+		// Merge fields and zoom range of all layers written to this one (write_to)
+		const LayerDef &target = layers[lt->at(0)];
+		std::map<std::string, uint> attributeMap;
+		uint minzoom = target.minzoom, maxzoom = target.maxzoom;
+		for (uint layerNum : *lt) {
+			const LayerDef &layer = layers[layerNum];
+			attributeMap.insert(layer.attributeMap.begin(), layer.attributeMap.end());
+			minzoom = std::min(minzoom, layer.minzoom);
+			maxzoom = std::max(maxzoom, layer.maxzoom);
 		}
 		Value fieldObj(kObjectType);
-		for (auto jt = it->attributeMap.begin(); jt != it->attributeMap.end(); ++jt) {
+		for (auto jt = attributeMap.begin(); jt != attributeMap.end(); ++jt) {
 			Value k(jt->first.c_str(), allocator);
 			switch (jt->second) {
 				case 0: fieldObj.AddMember(k, "String" , allocator); break;
 				case 1:	fieldObj.AddMember(k, "Number" , allocator); break;
 				case 2:	fieldObj.AddMember(k, "Boolean", allocator); break;
+				case 3:	fieldObj.AddMember(k, "Number" , allocator); break;
 			}
 		}
 		Value layerObj(kObjectType);
-		Value name(it->name.c_str(), allocator);
-		layerObj.AddMember("id",      name,        allocator);
-		layerObj.AddMember("fields",  fieldObj,    allocator);
-		layerObj.AddMember("minzoom", it->minzoom, allocator);
-		layerObj.AddMember("maxzoom", it->maxzoom, allocator);
+		Value name(target.name.c_str(), allocator);
+		layerObj.AddMember("id",      name,     allocator);
+		layerObj.AddMember("fields",  fieldObj, allocator);
+		layerObj.AddMember("minzoom", minzoom,  allocator);
+		layerObj.AddMember("maxzoom", maxzoom,  allocator);
 		layerArray.PushBack(layerObj, allocator);
 	}
 
@@ -230,6 +296,8 @@ Config::Config() {
 	clippingBoxFromJSON = false;
 	baseZoom = 0;
 	combineBelow = 0;
+	compressionLevel = 6;
+	tileFormat = TileFormat::MVT;
 }
 
 Config::~Config() { }
@@ -266,6 +334,26 @@ void Config::readConfig(rapidjson::Document &jsonConfig, bool &hasClippingBox, B
 	compressOpt    = jsonConfig["settings"]["compress"].GetString();
 	combineBelow   = jsonConfig["settings"].HasMember("combine_below") ? jsonConfig["settings"]["combine_below"].GetUint() : 0;
 	mvtVersion     = jsonConfig["settings"].HasMember("mvt_version") ? jsonConfig["settings"]["mvt_version"].GetUint() : 2;
+	if (jsonConfig["settings"].HasMember("compression_level")) {
+		if (!jsonConfig["settings"]["compression_level"].IsInt() || jsonConfig["settings"]["compression_level"].GetInt() < 1 || jsonConfig["settings"]["compression_level"].GetInt() > 12) {
+			cerr << "\"compression_level\" should be a whole number from 1 (fastest) to 12 (smallest) in JSON file." << endl;
+			exit (EXIT_FAILURE);
+		}
+		compressionLevel = jsonConfig["settings"]["compression_level"].GetInt();
+	}
+	std::string tileFormatOpt = jsonConfig["settings"].HasMember("tile_format") ? jsonConfig["settings"]["tile_format"].GetString() : "mvt";
+	if      (tileFormatOpt == "mvt") { tileFormat = TileFormat::MVT; }
+	else if (tileFormatOpt == "mlt") {
+#ifdef TILEMAKER_WITH_MLT
+		tileFormat = TileFormat::MLT;
+#else
+		cerr << "\"tile_format\": \"mlt\" requires tilemaker to be built with MLT support (cmake -DTILEMAKER_WITH_MLT=ON)." << endl;
+		exit (EXIT_FAILURE);
+#endif
+	} else {
+		cerr << "\"tile_format\" should be any of \"mvt\",\"mlt\" in JSON file." << endl;
+		exit (EXIT_FAILURE);
+	}
 	projectName    = jsonConfig["settings"]["name"].GetString();
 	projectVersion = jsonConfig["settings"]["version"].GetString();
 	projectDesc    = jsonConfig["settings"]["description"].GetString();
@@ -292,6 +380,7 @@ void Config::readConfig(rapidjson::Document &jsonConfig, bool &hasClippingBox, B
 
 	// Check config is valid
 	if (endZoom > baseZoom) { cerr << "maxzoom must be the same or smaller than basezoom." << endl; exit (EXIT_FAILURE); }
+	if (endZoom > 29) { cerr << "maxzoom must be 29 or smaller." << endl; exit (EXIT_FAILURE); }
 	if (! compressOpt.empty()) {
 		if      (compressOpt == "gzip"   ) { gzip = true;  }
 		else if (compressOpt == "deflate") { gzip = false; }
@@ -324,7 +413,8 @@ void Config::readConfig(rapidjson::Document &jsonConfig, bool &hasClippingBox, B
 		int    combinePolyBelow=it->value.HasMember("combine_polygons_below") ? it->value["combine_polygons_below"].GetInt() : 0;
 		bool sortZOrderAscending = it->value.HasMember("z_order_ascending") ? it->value["z_order_ascending"].GetBool() : (featureLimit==0);
 		string algo           = it->value.HasMember("simplify_algorithm") ? it->value["simplify_algorithm"].GetString() : "";
-		uint simplifyAlgo = algo=="visvalingam" ? LayerDef::VISVALINGAM : LayerDef::DOUGLAS_PEUCKER;
+		uint simplifyAlgo = algo=="visvalingam" ? LayerDef::VISVALINGAM : 
+		                    algo=="buildings"   ? LayerDef::BUILDINGS : LayerDef::DOUGLAS_PEUCKER;
 		string source = it->value.HasMember("source") ? it->value["source"].GetString() : "";
 		vector<string> sourceColumns;
 		bool allSourceColumns = false;
@@ -342,11 +432,37 @@ void Config::readConfig(rapidjson::Document &jsonConfig, bool &hasClippingBox, B
 		}
 		string indexName = it->value.HasMember("index_column") ? it->value["index_column"].GetString() : "";
 
-		layers.addLayer(layerName, minZoom, maxZoom,
+		uint layerNum = layers.addLayer(layerName, minZoom, maxZoom,
 				simplifyBelow, simplifyLevel, simplifyLength, simplifyRatio, simplifyAlgo,
 				filterBelow, filterArea, sortZOrderAscending, featureLimit, featureLimitBelow, combinePoints, combineLinesBelow, combinePolyBelow,
 				source, sourceColumns, allSourceColumns, indexed, indexName,
 				writeTo);
+
+		// Also repair clipped-and-quantised geometry such as ocean shapefiles,
+		// which is otherwise written out invalid
+		if (it->value.HasMember("repair_polygons"))
+			layers.layers[layerNum].repairPolygons = it->value["repair_polygons"].GetBool();
+
+		// Decluttering (thinning out point features by the score their profile gives them)
+		if (it->value.HasMember("declutter_below")) {
+			LayerDef &layerDef = layers.layers[layerNum];
+			int declutterBelow = it->value["declutter_below"].GetInt();
+			if (declutterBelow > 15) {		// minZoom is a 4-bit field
+				cerr << "declutter_below in layer " << layerName << " capped at z15" << endl;
+				declutterBelow = 15;
+			}
+			layerDef.declutterBelow = declutterBelow;
+			if (it->value.HasMember("declutter_distance" )) layerDef.declutterDistance  = it->value["declutter_distance" ].GetDouble();
+			if (it->value.HasMember("declutter_threshold")) layerDef.declutterThreshold = it->value["declutter_threshold"].GetDouble();
+		}
+
+		// Clustering (writing nearby points with identical attributes as one)
+		if (it->value.HasMember("cluster_below")) {
+			LayerDef &layerDef = layers.layers[layerNum];
+			layerDef.clusterBelow = it->value["cluster_below"].GetInt();
+			if (it->value.HasMember("cluster_distance")) layerDef.clusterDistance = it->value["cluster_distance"].GetDouble();
+			if (it->value.HasMember("cluster_ratio"   )) layerDef.clusterRatio    = it->value["cluster_ratio"   ].GetDouble();
+		}
 
 		cout << "Layer " << layerName << " (z" << minZoom << "-" << maxZoom << ")";
 		if (it->value.HasMember("write_to")) { cout << " -> " << it->value["write_to"].GetString(); }

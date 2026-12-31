@@ -4,9 +4,13 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE "Release")
 endif()
 
-project(tilemaker)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" tilemaker_version LIMIT_COUNT 1)
+string(STRIP "${tilemaker_version}" tilemaker_version)
+
+project(tilemaker VERSION ${tilemaker_version})
 
 OPTION(TILEMAKER_BUILD_STATIC "Attempt to link dependencies static" OFF)
+OPTION(TILEMAKER_WITH_MLT "Support writing MapLibre Tiles (MLT); needs CMake 3.25+" OFF)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
@@ -38,10 +42,16 @@ else()
 endif()
 
 set(BOOST_HAS_SYSTEM false)
+set(BOOST_HAS_THROW_EXCEPTION false)
 
 find_package(Boost 1.89 QUIET COMPONENTS filesystem program_options)
 
-if(NOT Boost_FOUND)
+if(Boost_FOUND)
+	find_package(Boost 1.89 QUIET COMPONENTS throw_exception)
+	if(TARGET Boost::throw_exception)
+		set(BOOST_HAS_THROW_EXCEPTION true)
+	endif()
+else()
 	find_package(Boost 1.66 REQUIRED COMPONENTS system filesystem program_options)
 	set(BOOST_HAS_SYSTEM true)
 endif()
@@ -60,15 +70,68 @@ else()
 	include_directories(${LUAJIT_INCLUDE_DIR})
 endif()
 
-set(CMAKE_CXX_STANDARD 17)
-
-if(!TM_VERSION)
-	execute_process(
-		COMMAND git describe --tags --abbrev=0
-		OUTPUT_VARIABLE tm_version
-		OUTPUT_STRIP_TRAILING_WHITESPACE)
-	add_compile_definitions(TM_VERSION=${tm_version})
+# The MLT encoder needs C++20; otherwise C++17 is enough, so older compilers still work
+if(TILEMAKER_WITH_MLT)
+	set(CMAKE_CXX_STANDARD 20)
+else()
+	set(CMAKE_CXX_STANDARD 17)
 endif()
+# tilemaker doesn't use coroutines, and Boost.Asio's C++20 coroutine support
+# doesn't compile with some Boost versions (e.g. 1.74 in Debian bookworm)
+add_compile_definitions(BOOST_ASIO_DISABLE_CO_AWAIT)
+
+if(TILEMAKER_WITH_MLT)
+	# The C++ MLT encoder from the MapLibre Tile spec repository. Only the submodules
+	# the encoder needs are fetched; set FETCHCONTENT_SOURCE_DIR_MLT to use a local checkout.
+	include(FetchContent)
+	set(MLT_WITH_JSON OFF CACHE BOOL "" FORCE)
+	set(MLT_WITH_TESTS OFF CACHE BOOL "" FORCE)
+	set(MLT_WITH_TOOLS OFF CACHE BOOL "" FORCE)
+	FetchContent_Declare(mlt
+		GIT_REPOSITORY https://github.com/maplibre/maplibre-tile-spec.git
+		GIT_TAG a9fa488f54ba5e7edf0151cf61f7b297d76dffe2
+		GIT_SUBMODULES cpp/vendor/fsst cpp/vendor/earcut
+		SOURCE_SUBDIR cpp)
+	FetchContent_MakeAvailable(mlt)
+endif()
+
+if(NOT TM_VERSION)
+	set(TM_VERSION v${PROJECT_VERSION})
+	find_package(Git QUIET)
+	if(NOT GIT_FOUND OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+		set(TM_VERSION ${TM_VERSION}+nogit)
+	else()
+		execute_process(
+			COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=12 HEAD
+			OUTPUT_VARIABLE tm_git_sha
+			RESULT_VARIABLE tm_git_sha_result
+			ERROR_QUIET
+			OUTPUT_STRIP_TRAILING_WHITESPACE)
+		execute_process(
+			COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" describe --exact-match --tags HEAD
+			OUTPUT_VARIABLE tm_git_tag
+			RESULT_VARIABLE tm_git_tag_result
+			ERROR_QUIET
+			OUTPUT_STRIP_TRAILING_WHITESPACE)
+		if(tm_git_sha_result EQUAL 0 AND NOT tm_git_sha STREQUAL "")
+			set(tm_git_dirty_suffix)
+			execute_process(
+				COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" diff-index --quiet HEAD --
+				RESULT_VARIABLE tm_git_dirty_result
+				ERROR_QUIET
+				OUTPUT_QUIET)
+			if(tm_git_dirty_result EQUAL 1)
+				set(tm_git_dirty_suffix .dirty)
+			endif()
+			if(NOT (tm_git_tag_result EQUAL 0 AND tm_git_tag STREQUAL TM_VERSION AND tm_git_dirty_suffix STREQUAL ""))
+				set(TM_VERSION ${TM_VERSION}+g${tm_git_sha}${tm_git_dirty_suffix})
+			endif()
+		else()
+			set(TM_VERSION ${TM_VERSION}+nogit)
+		endif()
+	endif()
+endif()
+add_compile_definitions(TM_VERSION=${TM_VERSION})
 
 if(MSVC)
  	find_package(unofficial-sqlite3 CONFIG REQUIRED)
@@ -86,10 +149,19 @@ else()
 	set(THREAD_LIB pthread)
 endif()
 
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/resources/config-schema.json" TILEMAKER_CONFIG_SCHEMA_JSON)
+configure_file(
+	cmake/config_schema.h.in
+	"${CMAKE_BINARY_DIR}/config_schema.h"
+	@ONLY)
+
 file(GLOB tilemaker_src_files
 	src/attribute_store.cpp
+	src/cluster.cpp
+	src/config_validator.cpp
 	src/coordinates.cpp
 	src/coordinates_geom.cpp
+	src/declutter.cpp
 	src/external/streamvbyte_decode.c
 	src/external/streamvbyte_encode.c
 	src/external/streamvbyte_zigzag.c
@@ -126,6 +198,7 @@ file(GLOB tilemaker_src_files
 	src/shp_mem_tiles.cpp
 	src/shp_processor.cpp
 	src/significant_tags.cpp
+	src/simplify_buildings.cpp
 	src/sorted_node_store.cpp
 	src/sorted_way_store.cpp
 	src/tag_map.cpp
@@ -137,18 +210,28 @@ file(GLOB tilemaker_src_files
 	src/visvalingam.cpp
 	src/way_stores.cpp
   )
+if(TILEMAKER_WITH_MLT)
+	list(APPEND tilemaker_src_files src/mlt_writer.cpp)
+endif()
 add_executable(tilemaker ${tilemaker_src_files})
 target_include_directories(tilemaker PRIVATE include)
+if(TILEMAKER_WITH_MLT)
+	target_compile_definitions(tilemaker PRIVATE TILEMAKER_WITH_MLT)
+	target_link_libraries(tilemaker mlt-cpp-encoder)
+endif()
 target_include_directories(tilemaker PRIVATE ${CMAKE_BINARY_DIR}) # for generated files
 target_link_libraries(tilemaker
 		${THREAD_LIB} ${CMAKE_DL_LIBS}
-		${LUA_LIBRARIES}
+		${LUA_LIBRARIES} ${LUAJIT_LIBRARIES}
 		shapelib::shp
 		SQLite::SQLite3
 		Rapidjson::rapidjson
 		Boost::filesystem Boost::program_options)
 if(BOOST_HAS_SYSTEM)
 	target_link_libraries(tilemaker Boost::system)
+endif()
+if(BOOST_HAS_THROW_EXCEPTION)
+	target_link_libraries(tilemaker Boost::throw_exception)
 endif()
 
 include(CheckCxxAtomic)
@@ -162,5 +245,8 @@ install(FILES docs/man/tilemaker.1 DESTINATION share/man/man1)
 add_executable(tilemaker-server server/server.cpp)
 target_include_directories(tilemaker-server PRIVATE include)
 target_link_libraries(tilemaker-server ${THREAD_LIB} ${CMAKE_DL_LIBS} SQLite::SQLite3 Boost::filesystem Boost::program_options)
+if(BOOST_HAS_THROW_EXCEPTION)
+	target_link_libraries(tilemaker-server Boost::throw_exception)
+endif()
 
 install(TARGETS tilemaker tilemaker-server RUNTIME DESTINATION bin)

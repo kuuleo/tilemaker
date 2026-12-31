@@ -1,9 +1,11 @@
 #include "osm_mem_tiles.h"
 #include "node_store.h"
 #include "way_store.h"
+#include "clip_line.h"
 using namespace std;
 
 thread_local GeometryCache<Linestring> linestringCache;
+thread_local std::vector<LatpLon> wayNodes;
 
 OsmMemTiles::OsmMemTiles(
 	size_t threadNum,
@@ -34,6 +36,7 @@ LatpLon OsmMemTiles::buildNodeGeometry(
 		Linestring& ls = getOrBuildLinestring(objectID);
 		Point centroid;
 		Polygon p;
+		p.outer().reserve(ls.size());
 		geom::assign_points(p, ls);
 		geom::centroid(p, centroid);
 		return LatpLon{(int32_t)(centroid.y()*10000000.0), (int32_t)(centroid.x()*10000000.0)};
@@ -47,45 +50,22 @@ Geometry OsmMemTiles::buildWayGeometry(
 	const NodeID objectID,
 	const TileBbox &bbox
 ) {
-	if (objectID < OSM_THRESHOLD || (geomType == POLYGON_ && IS_WAY(objectID))) {
+	if (objectID < OSM_THRESHOLD || (geomType == POLYGON_ && (IS_WAY(objectID) || IS_WAY_REV(objectID)))) {
 		return TileDataSource::buildWayGeometry(geomType, objectID, bbox);
 	}
 
 	if (geomType == LINESTRING_ && IS_WAY(objectID)) {
-		Linestring& ls = getOrBuildLinestring(objectID);
-
-		MultiLinestring out;
-		if(ls.empty())
-			return out;
-
-		Linestring current_ls;
-		geom::append(current_ls, ls[0]);
-
-		for(size_t i = 1; i < ls.size(); ++i) {
-			if(!geom::intersects(Linestring({ ls[i-1], ls[i] }), bbox.clippingBox)) {
-				if(current_ls.size() > 1)
-					out.push_back(std::move(current_ls));
-				current_ls.clear();
-			}
-			geom::append(current_ls, ls[i]);
-		}
-
-		if(current_ls.size() > 1)
-			out.push_back(std::move(current_ls));
-
-		MultiLinestring result;
-		geom::intersection(out, bbox.getExtendBox(), result);
-		return result;
-
+		return clip_linestring_for_tile(getOrBuildLinestring(objectID), bbox.clippingBox, bbox.getExtendBox());
 	}
 
 	throw std::runtime_error("buildWayGeometry: unexpected objectID: " + std::to_string(objectID));
 }
 
 void OsmMemTiles::populateLinestring(Linestring& ls, NodeID objectID) const {
-	std::vector<LatpLon> nodes = wayStore.at(OSM_ID(objectID));
+	wayStore.at(OSM_ID(objectID), wayNodes);
+	ls.reserve(wayNodes.size());
 
-	for (const LatpLon& node : nodes) {
+	for (const LatpLon& node : wayNodes) {
 		boost::geometry::range::push_back(ls, boost::geometry::make<Point>(node.lon/10000000.0, node.latp/10000000.0));
 	}
 }
@@ -95,6 +75,14 @@ Linestring& OsmMemTiles::getOrBuildLinestring(NodeID objectID) const {
 	//
 	// This is safe, because this function is the only thing that can
 	// create/destroy entries in the cache, and the cache is thread-local.
+
+	// The cache is a pure memo of the way store; empty it whenever this thread
+	// starts a new tile batch so its linestrings don't pin heap between batches.
+	thread_local uint64_t lastBatch = 0;
+	if (lastBatch != clipCacheBatchId) {
+		lastBatch = clipCacheBatchId;
+		linestringCache.clear();
+	}
 
 	Linestring* cachedEntry = linestringCache.get(objectID);
 	if (cachedEntry != nullptr)
@@ -119,11 +107,16 @@ void OsmMemTiles::populateMultiPolygon(MultiPolygon& dst, NodeID objectID) {
 	//
 	// There are some exceptions, but some rough measurements showed caching
 	// hurt overall throughput.
-	Linestring ls;
-	populateLinestring(ls, objectID);
-	Polygon p;
-	geom::assign_points(p, ls);
-	dst.push_back(p);
+	wayStore.at(OSM_ID(objectID), wayNodes);
+	dst.reserve(dst.size() + 1);
+	dst.emplace_back();
+	Ring& outer = dst.back().outer();
+	outer.reserve(wayNodes.size());
+	for (const LatpLon& node : wayNodes)
+		outer.push_back(boost::geometry::make<Point>(node.lon/10000000.0, node.latp/10000000.0));
+	if (IS_WAY_REV(objectID))
+		std::reverse(outer.begin(), outer.end());
+
 }
 
 void OsmMemTiles::Clear() {

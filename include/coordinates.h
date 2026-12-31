@@ -7,6 +7,7 @@
 //
 // Things that pull in boost::geometry should go in coordinates_geom.h
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -93,11 +94,16 @@ double rad2deg(double rad);
 // max/min latitudes
 constexpr double MaxLat = 85.0511;
 constexpr double MinLat = -MaxLat;
+constexpr double MaxLatp = 180.0;
+constexpr double MinLatp = -MaxLatp;
 
 // Project latitude (spherical Mercator)
 // (if calling with raw coords, remember to divide/multiply by 10000000.0)
 double lat2latp(double lat);
 double latp2lat(double latp);
+// int(lat2latp(lat / 1e7) * 1e7) for a latitude in 1e-7 degrees (as read from .osm.pbf), exactly
+// the same value, fast (see coordinates.cpp)
+int32_t lat2latpE7(int32_t lat);
 
 // Tile conversions
 double lon2tilexf(double lon, uint8_t z);
@@ -125,6 +131,10 @@ double meter2degp(double meter, double latp);
 
 // the range between smallest y and largest y is filled, for each x
 void fillCoveredTiles(std::unordered_set<TileCoordinates> &tileSet);
+// Same for a vector sorted by TileCoordinatesCompare without duplicates; the result stays sorted and unique.
+void fillCoveredTiles(std::vector<TileCoordinates> &tiles);
+// Sort (TileCoordinatesCompare) and dedupe tiles[start, end).
+void sortUniqueTiles(std::vector<TileCoordinates> &tiles, std::size_t start = 0);
 
 #endif //_COORDINATES_H
 

@@ -17,6 +17,62 @@ Branch `hatch` carries the current work:
 the multilingual name injector (13 languages at all 16 call sites), and
 waterways ranked by how far the whole river reaches.
 
+```bash
+docker run -it --rm --pull always -v $(pwd):/data \
+  ghcr.io/systemed/tilemaker:master \
+  /data/monaco-latest.osm.pbf \
+  --output /data/monaco-latest.pmtiles
+```
+
+To run tilemaker with a custom configuration using coastlines and landcover you have two options
+1. In the config.json use absolute paths such as `/data/coastline/water_polygons.shp` or
+2. Set the docker workdir `-w /data` with relative paths `coastline/water_polygons.shp` (see below)
+
+```bash
+docker run -it --rm --pull always -v $(pwd):/data -w /data \
+  ghcr.io/systemed/tilemaker:master \
+  /data/monaco-latest.osm.pbf \
+  --output /data/monaco-latest.pmtiles \
+  --config /data/config-coastline.json \
+  --process /data/process-coastline.lua
+```
+
+## Installing
+
+tilemaker is written in C++14. The Makefile builds it as C++14 and the cmake build as C++17; writing MapLibre Tiles (MLT) needs a C++20 compiler. The chief dependencies are:
+
+* Boost (latest version advised, 1.66 minimum)
+* Lua (5.1 or later) or LuaJIT
+* sqlite3
+* shapelib
+* rapidjson
+
+Other third-party code is bundled in the include/ directory.
+
+You can then simply install with:
+
+    make
+    sudo make install
+	
+For detailed installation instructions for your operating system, see [INSTALL.md](docs/INSTALL.md).
+
+## Out-of-the-box setup
+
+tilemaker comes with configuration files compatible with the popular [OpenMapTiles](https://openmaptiles.org) schema, and a demonstration map server. You'll run tilemaker to make vector tiles from your `.osm.pbf` source data. To create the tiles, run this from the tilemaker directory:
+
+    tilemaker /path/to/your/input.osm.pbf /path/to/your/output.mbtiles
+
+tilemaker keeps everything in RAM by default. To process large areas without running out of memory, tell it to use temporary storage on SSD:
+
+    tilemaker /path/to/your/input.osm.pbf /path/to/your/output.mbtiles --store /path/to/your/ssd
+
+Then, to serve your tiles using the demonstration server:
+
+    cd server
+	tilemaker-server /path/to/your/output.mbtiles
+
+You can now navigate to http://localhost:8080/ and see your map!
+
 Driven by
 [`kuuleo/sequentially-generate-planet-mbtiles`](https://github.com/kuuleo/sequentially-generate-planet-mbtiles),
 which clones this into `~/.cache/`. Reasoning lives in

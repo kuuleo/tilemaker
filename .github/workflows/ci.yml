@@ -5,24 +5,180 @@ on:
     branches: [ master ]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 env:
-  AREA: liechtenstein
+  AREA: monaco
+  PBF: test/monaco.pbf
+  ACTIONLINT_VERSION: 1.7.12
 
 jobs:
+
+  changes:
+    name: Check changed files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runtime: ${{ steps.filter.outputs.runtime }}
+
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+
+    - name: Check for runtime changes
+      id: filter
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "${BASE_SHA}" || "${BASE_SHA}" =~ ^0+$ ]] ||
+           ! git cat-file -e "${BASE_SHA}^{commit}" ||
+           ! git cat-file -e "${HEAD_SHA}^{commit}"; then
+          echo "runtime=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Changed file check"
+            echo ""
+            echo "Unable to determine the changed files, so the full CI matrix will run."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        runtime=false
+        changed_count=0
+        while IFS= read -r -d '' path; do
+          changed_count=$((changed_count + 1))
+          case "$path" in
+            .github/workflows/ci.yml)
+              runtime=true
+              ;;
+            CMakeLists.txt|Makefile|Dockerfile|action.yml|VERSION)
+              runtime=true
+              ;;
+            get-coastline.sh|get-landcover.sh|get-monaco.sh)
+              runtime=true
+              ;;
+            cmake/*|include/*|resources/*|server/*|src/*|test/*)
+              runtime=true
+              ;;
+          esac
+        done < <(git diff --name-only -z "${BASE_SHA}" "${HEAD_SHA}")
+
+        echo "runtime=${runtime}" >> "$GITHUB_OUTPUT"
+        {
+          echo "### Changed file check"
+          echo ""
+          echo "Changed files: ${changed_count}"
+          echo "Runtime-impacting changes: ${runtime}"
+          if [[ "${runtime}" != "true" ]]; then
+            echo ""
+            echo "Only non-runtime files changed, so build and tile-generation jobs were skipped."
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+  static-validation:
+    name: Static validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: changes
+    if: ${{ needs.changes.outputs.runtime == 'true' }}
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install static validation tools
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y lua5.4 shellcheck
+        mkdir -p "${RUNNER_TEMP}/bin"
+        GOBIN="${RUNNER_TEMP}/bin" go install "github.com/rhysd/actionlint/cmd/actionlint@v${ACTIONLINT_VERSION}"
+
+    - name: Validate GitHub workflows
+      run: |
+        git ls-files -z -- '.github/workflows/*.yml' '.github/workflows/*.yaml' |
+          xargs -0 -r "${RUNNER_TEMP}/bin/actionlint"
+
+    - name: Validate shell scripts
+      run: |
+        git ls-files -z -- '*.sh' |
+          xargs -0 -r shellcheck
+
+    - name: Validate JSON files
+      run: |
+        python3 <<'PY'
+        import json
+        import pathlib
+        import subprocess
+
+        files = subprocess.check_output([
+            "git", "ls-files", "-z", "--", "*.json"
+        ]).decode().split("\0")
+
+        for filename in sorted(filter(None, files)):
+            path = pathlib.Path(filename)
+            with path.open(encoding="utf-8") as handle:
+                json.load(handle)
+            print(path)
+        PY
+
+    - name: Validate version metadata
+      run: |
+        python3 <<'PY'
+        import pathlib
+        import re
+
+        version = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise SystemExit(f"VERSION must use X.Y.Z format, got {version!r}")
+        PY
+
+    - name: Validate Lua profiles
+      run: |
+        git ls-files -z -- 'resources/*.lua' |
+          xargs -0 -r luac5.4 -p
+
+    - name: Validate Python CI scripts
+      run: |
+        git ls-files -z -- '.github/scripts/*.py' |
+          xargs -0 -r python3 -m py_compile
 
   Windows-Build:
     name: Windows (CMake)
     runs-on: windows-latest
+    timeout-minutes: 120
+    needs:
+      - changes
+      - static-validation
+    if: ${{ needs.changes.outputs.runtime == 'true' }}
+    env:
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}\vcpkg-binary-cache,readwrite
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
 
-    - name: Enable vcpkg cache
-      uses: actions/cache@v4
+    - name: Detect runner image
+      id: runner-image
+      shell: pwsh
+      run: |
+        $imageOS = if ($env:ImageOS) { $env:ImageOS } else { "unknown" }
+        $imageVersion = if ($env:ImageVersion) { $env:ImageVersion } else { "unknown" }
+        "image-os=$imageOS" >> $env:GITHUB_OUTPUT
+        "image-version=$imageVersion" >> $env:GITHUB_OUTPUT
+
+    - name: Enable vcpkg binary cache
+      uses: actions/cache@v5
       with:
-        path: c:\vcpkg\installed
-        key: windows-vcpkg-x64-0 # Increase the number whenever dependencies are modified
-        restore-keys: windows-vcpkg-x64
+        path: ${{ github.workspace }}\vcpkg-binary-cache
+        key: vcpkg-binary-${{ runner.os }}-${{ steps.runner-image.outputs.image-os }}-${{ steps.runner-image.outputs.image-version }}-x64-windows-static-md-${{ hashFiles('.github/workflows/ci.yml') }}
+        restore-keys: vcpkg-binary-${{ runner.os }}-${{ steps.runner-image.outputs.image-os }}-${{ steps.runner-image.outputs.image-version }}-x64-windows-static-md-
 
     - name: Build dependencies
       run: |
@@ -30,20 +186,50 @@ jobs:
 
     - name: Build tilemaker
       run: |
-        mkdir ${{ github.workspace }}\build        
-        cd ${{ github.workspace }}\build && cmake -DTILEMAKER_BUILD_STATIC=ON -DVCPKG_TARGET_TRIPLET="x64-windows-static-md" -DCMAKE_TOOLCHAIN_FILE="c:\vcpkg\scripts\buildsystems\vcpkg.cmake"  ..
+        mkdir ${{ github.workspace }}\build
+        cd ${{ github.workspace }}\build && cmake -DTILEMAKER_BUILD_STATIC=ON -DVCPKG_TARGET_TRIPLET="x64-windows-static-md" -DCMAKE_TOOLCHAIN_FILE="${env:VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" ..
         cd ${{ github.workspace }}\build && cmake --build . --config RelWithDebInfo
 
-    - name: Build openmaptiles-compatible mbtiles files of Liechtenstein
+    - name: Build openmaptiles-compatible mbtiles files of Monaco
       run: |
-        Invoke-WebRequest -Uri https://download.geofabrik.de/europe/${{ env.AREA }}-latest.osm.pbf -OutFile ${{ env.AREA }}.osm.pbf -MaximumRedirection 5
-        ${{ github.workspace }}\build\RelWithDebInfo\tilemaker.exe ${{ env.AREA }}.osm.pbf --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output=${{ env.AREA }}.pmtiles --verbose
-        ${{ github.workspace }}\build\RelWithDebInfo\tilemaker.exe ${{ env.AREA }}.osm.pbf --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output=${{ env.AREA }}.mbtiles --store osm_store --verbose
+        $tilemaker = "${{ github.workspace }}\build\RelWithDebInfo\tilemaker.exe"
+        function Invoke-Tilemaker {
+          param([string] $Output, [string[]] $Arguments)
+          Write-Host "::group::Build $Output"
+          & $tilemaker @Arguments
+          $status = $LASTEXITCODE
+          Write-Host "::endgroup::"
+          if ($status -ne 0) {
+            Write-Error "tilemaker failed while writing $Output with exit code $status"
+            exit $status
+          }
+          if (!(Test-Path -LiteralPath $Output) -or (Get-Item -LiteralPath $Output).Length -eq 0) {
+            Write-Error "tilemaker did not create $Output"
+            exit 1
+          }
+        }
+
+        Invoke-Tilemaker "${{ env.AREA }}.pmtiles" @("${{ env.PBF }}", "--config=resources/config-openmaptiles.json", "--process=resources/process-openmaptiles.lua", "--output=${{ env.AREA }}.pmtiles", "--verbose")
+        Invoke-Tilemaker "${{ env.AREA }}-repeat.pmtiles" @("${{ env.PBF }}", "--config=resources/config-openmaptiles.json", "--process=resources/process-openmaptiles.lua", "--output=${{ env.AREA }}-repeat.pmtiles", "--verbose")
+        Invoke-Tilemaker "${{ env.AREA }}.mbtiles" @("${{ env.PBF }}", "--config=resources/config-openmaptiles.json", "--process=resources/process-openmaptiles.lua", "--output=${{ env.AREA }}.mbtiles", "--store", "${{ runner.temp }}\osm_store", "--verbose")
+        Invoke-Tilemaker "${{ env.AREA }}-repeat.mbtiles" @("${{ env.PBF }}", "--config=resources/config-openmaptiles.json", "--process=resources/process-openmaptiles.lua", "--output=${{ env.AREA }}-repeat.mbtiles", "--store", "${{ runner.temp }}\osm_store_repeat", "--verbose")
+
+    - name: Upload generated tiles
+      uses: actions/upload-artifact@v7
+      with:
+        name: tile-outputs-windows-cmake
+        retention-days: 14
+        path: |
+          ${{ env.AREA }}.mbtiles
+          ${{ env.AREA }}.pmtiles
+          ${{ env.AREA }}-repeat.mbtiles
+          ${{ env.AREA }}-repeat.pmtiles
 
     - name: 'Upload compiled executable'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: tilemaker-windows
+        retention-days: 14
         path: |
           ${{ github.workspace }}\resources
           ${{ github.workspace }}\build\RelWithDebInfo\tilemaker.exe
@@ -51,65 +237,119 @@ jobs:
 
   unix-build:  
     strategy:  
+      fail-fast: false
       matrix: 
         include:
           - os: ubuntu-22.04
             triplet: x64-linux
             executable: tilemaker
-            path: /usr/local/share/vcpkg/installed
-            toolchain: /usr/local/share/vcpkg/scripts/buildsystems/vcpkg.cmake
     name: ${{ matrix.os }} (CMake)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    needs:
+      - changes
+      - static-validation
+    if: ${{ needs.changes.outputs.runtime == 'true' }}
+    env:
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg-binary-cache,readwrite
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
 
-    - name: Enable vcpkg cache
-      uses: actions/cache@v4
+    - name: Detect runner image
+      id: runner-image
+      run: |
+        echo "image-os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+        echo "image-version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+    - name: Enable vcpkg binary cache
+      uses: actions/cache@v5
       with:
-        path: ${{ matrix.path }}
-        key: vcpkg-${{ matrix.triplet }}-0 # Increase the number whenever dependencies are modified
-        restore-keys: vcpkg-${{ matrix.triplet }}
+        path: ${{ github.workspace }}/vcpkg-binary-cache
+        key: vcpkg-binary-${{ runner.os }}-${{ steps.runner-image.outputs.image-os }}-${{ steps.runner-image.outputs.image-version }}-${{ matrix.triplet }}-${{ hashFiles('.github/workflows/ci.yml') }}
+        restore-keys: vcpkg-binary-${{ runner.os }}-${{ steps.runner-image.outputs.image-os }}-${{ steps.runner-image.outputs.image-version }}-${{ matrix.triplet }}-
 
     - name: Build dependencies
       run: |
-        vcpkg install --triplet=${{ matrix.triplet }} lua shapelib zlib protobuf[zlib] sqlite3 boost-program-options boost-filesystem boost-geometry boost-system boost-asio boost-interprocess boost-iostreams boost-sort rapidjson
+        vcpkg install --triplet="${{ matrix.triplet }}" lua shapelib zlib protobuf[zlib] sqlite3 boost-program-options boost-filesystem boost-geometry boost-system boost-asio boost-interprocess boost-iostreams boost-sort rapidjson
 
     - name: Build tilemaker
       run: |
         mkdir build
         cd build
-        cmake -DTILEMAKER_BUILD_STATIC=ON -DCMAKE_BUILD_TYPE=Release -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DCMAKE_TOOLCHAIN_FILE=${{ matrix.toolchain }} -DCMAKE_CXX_COMPILER=g++ ..
+        cmake -DTILEMAKER_BUILD_STATIC=ON -DTILEMAKER_WITH_MLT=ON -DCMAKE_BUILD_TYPE=Release -DVCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DCMAKE_CXX_COMPILER=g++ ..
         cmake --build . 
         strip tilemaker
 
-    - name: Build openmaptiles-compatible mbtiles files of Liechtenstein
+    - name: Build openmaptiles-compatible mbtiles files of Monaco
       run: |
-        curl -L https://download.geofabrik.de/europe/${{ env.AREA }}-latest.osm.pbf -o ${{ env.AREA }}.osm.pbf
-        ${{ github.workspace }}/build/${{ matrix.executable }} ${{ env.AREA }}.osm.pbf --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output=${{ env.AREA }}.pmtiles --verbose
-        ${{ github.workspace }}/build/${{ matrix.executable }} ${{ env.AREA }}.osm.pbf --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output=${{ env.AREA }}.mbtiles --verbose --store /tmp/store
+        run_tilemaker() {
+          output="$1"
+          shift
+          echo "::group::Build ${output}"
+          if "$@"; then
+            echo "::endgroup::"
+          else
+            status="$?"
+            echo "::endgroup::"
+            echo "::error title=Tile generation failed::tilemaker failed while writing ${output} with exit code ${status}"
+            exit "${status}"
+          fi
+          if [ ! -s "${output}" ]; then
+            echo "::error title=Tile output missing::tilemaker did not create ${output}"
+            exit 1
+          fi
+        }
+
+        tilemaker="${{ github.workspace }}/build/${{ matrix.executable }}"
+        run_tilemaker "${{ env.AREA }}.pmtiles" "${tilemaker}" "${{ env.PBF }}" --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output="${{ env.AREA }}.pmtiles" --verbose
+        run_tilemaker "${{ env.AREA }}-repeat.pmtiles" "${tilemaker}" "${{ env.PBF }}" --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output="${{ env.AREA }}-repeat.pmtiles" --verbose
+        run_tilemaker "${{ env.AREA }}.mbtiles" "${tilemaker}" "${{ env.PBF }}" --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output="${{ env.AREA }}.mbtiles" --verbose --store "${{ runner.temp }}/store"
+        run_tilemaker "${{ env.AREA }}-repeat.mbtiles" "${tilemaker}" "${{ env.PBF }}" --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output="${{ env.AREA }}-repeat.mbtiles" --verbose --store "${{ runner.temp }}/store-repeat"
+
+        jq '.settings.tile_format = "mlt"' resources/config-openmaptiles.json > "${{ runner.temp }}/config-openmaptiles-mlt.json"
+        run_tilemaker "${{ env.AREA }}-mlt.pmtiles" "${tilemaker}" "${{ env.PBF }}" --config="${{ runner.temp }}/config-openmaptiles-mlt.json" --process=resources/process-openmaptiles.lua --output="${{ env.AREA }}-mlt.pmtiles" --verbose
+
+    - name: Upload generated tiles
+      uses: actions/upload-artifact@v7
+      with:
+        name: tile-outputs-${{ matrix.os }}-cmake
+        retention-days: 14
+        path: |
+          ${{ env.AREA }}.mbtiles
+          ${{ env.AREA }}.pmtiles
+          ${{ env.AREA }}-repeat.mbtiles
+          ${{ env.AREA }}-repeat.pmtiles
+          ${{ env.AREA }}-mlt.pmtiles
 
     - name: 'Upload compiled executable'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: tilemaker-${{ matrix.os }}
+        retention-days: 14
         path: |
           ${{ github.workspace }}/resources
           ${{ github.workspace }}/build/${{ matrix.executable }}
 
   unix-makefile-build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-22.04
           - os: macos-latest
-          - os: macos-14
+          - os: macos-15
 
     name: ${{ matrix.os }} (Makefile)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    needs:
+      - changes
+      - static-validation
+    if: ${{ needs.changes.outputs.runtime == 'true' }}
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
 
     - name: Install Linux dependencies
       if: ${{ matrix.os == 'ubuntu-22.04' }}
@@ -117,7 +357,7 @@ jobs:
         sudo apt install build-essential libboost-dev libboost-filesystem-dev libboost-iostreams-dev libboost-program-options-dev libboost-system-dev luajit libluajit-5.1-dev liblua5.1-0-dev libshp-dev libsqlite3-dev rapidjson-dev zlib1g-dev
 
     - name: Install Mac OS X dependencies
-      if: ${{ matrix.os == 'macos-latest' || matrix.os == 'macos-14' }}
+      if: ${{ matrix.os == 'macos-latest' || matrix.os == 'macos-15' }}
       run: |
         c++ --version
         brew install boost lua shapelib rapidjson
@@ -127,46 +367,176 @@ jobs:
         make -j4
         make test
 
-    - name: Build openmaptiles-compatible mbtiles files of Liechtenstein
+    - name: Build openmaptiles-compatible mbtiles files of Monaco
       run: |
-        curl -L https://download.geofabrik.de/europe/${{ env.AREA }}-latest.osm.pbf -o ${{ env.AREA }}.osm.pbf
-        ./tilemaker ${{ env.AREA }}.osm.pbf --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output=${{ env.AREA }}.pmtiles --verbose
-        ./tilemaker ${{ env.AREA }}.osm.pbf --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output=${{ env.AREA }}.mbtiles --verbose --store /tmp/store
+        run_tilemaker() {
+          output="$1"
+          shift
+          echo "::group::Build ${output}"
+          if "$@"; then
+            echo "::endgroup::"
+          else
+            status="$?"
+            echo "::endgroup::"
+            echo "::error title=Tile generation failed::tilemaker failed while writing ${output} with exit code ${status}"
+            exit "${status}"
+          fi
+          if [ ! -s "${output}" ]; then
+            echo "::error title=Tile output missing::tilemaker did not create ${output}"
+            exit 1
+          fi
+        }
+
+        run_tilemaker "${{ env.AREA }}.pmtiles" ./tilemaker "${{ env.PBF }}" --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output="${{ env.AREA }}.pmtiles" --verbose
+        run_tilemaker "${{ env.AREA }}-repeat.pmtiles" ./tilemaker "${{ env.PBF }}" --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output="${{ env.AREA }}-repeat.pmtiles" --verbose
+        run_tilemaker "${{ env.AREA }}.mbtiles" ./tilemaker "${{ env.PBF }}" --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output="${{ env.AREA }}.mbtiles" --verbose --store "${{ runner.temp }}/store"
+        run_tilemaker "${{ env.AREA }}-repeat.mbtiles" ./tilemaker "${{ env.PBF }}" --config=resources/config-openmaptiles.json --process=resources/process-openmaptiles.lua --output="${{ env.AREA }}-repeat.mbtiles" --verbose --store "${{ runner.temp }}/store-repeat"
+
+    - name: Upload generated tiles
+      uses: actions/upload-artifact@v7
+      with:
+        name: tile-outputs-${{ matrix.os }}-makefile
+        retention-days: 14
+        path: |
+          ${{ env.AREA }}.mbtiles
+          ${{ env.AREA }}.pmtiles
+          ${{ env.AREA }}-repeat.mbtiles
+          ${{ env.AREA }}-repeat.pmtiles
 
 
   Github-Action:
     name: Generate mbtiles with Github Action
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs:
+      - docker-publish
+    if: ${{ github.ref == 'refs/heads/master' }}
 
     steps:
     - name: Check out repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v6
 
-    - name: Download PBF file
-      run: curl -L https://download.geofabrik.de/europe/${AREA}-latest.osm.pbf -o ${AREA}.osm.pbf
-
-    - name: Build openmaptiles-compatible mbtiles files of given area
+    - name: Build openmaptiles-compatible pmtiles file
       uses: ./
       with:
-        input: ${{ env.AREA }}.osm.pbf 
+        input: ${{ env.PBF }}
+        output: ${{ env.AREA }}.pmtiles
+
+    - name: Build repeat openmaptiles-compatible pmtiles file
+      uses: ./
+      with:
+        input: ${{ env.PBF }}
+        output: ${{ env.AREA }}-repeat.pmtiles
+
+    - name: Build openmaptiles-compatible mbtiles file
+      uses: ./
+      with:
+        input: ${{ env.PBF }}
         output: ${{ env.AREA }}.mbtiles
 
+    - name: Build repeat openmaptiles-compatible mbtiles file
+      uses: ./
+      with:
+        input: ${{ env.PBF }}
+        output: ${{ env.AREA }}-repeat.mbtiles
+
+    - name: Check generated tile files
+      run: |
+        for output in \
+          "${AREA}.mbtiles" \
+          "${AREA}.pmtiles" \
+          "${AREA}-repeat.mbtiles" \
+          "${AREA}-repeat.pmtiles"; do
+          if [ ! -s "${output}" ]; then
+            echo "::error title=Tile output missing::tilemaker did not create ${output}"
+            exit 1
+          fi
+        done
+
+    - name: Upload generated tiles
+      uses: actions/upload-artifact@v7
+      with:
+        name: tile-outputs-github-action
+        retention-days: 14
+        path: |
+          ${{ env.AREA }}.mbtiles
+          ${{ env.AREA }}.pmtiles
+          ${{ env.AREA }}-repeat.mbtiles
+          ${{ env.AREA }}-repeat.pmtiles
+
+# TEMPORARILY DISABLED: output is not yet byte-for-byte reproducible between runs, so this check isn't yet sensible.
+#  verify-generated-tiles:
+#    name: Verify generated tiles
+#    runs-on: ubuntu-latest
+#    timeout-minutes: 20
+#    needs:
+#      - Windows-Build
+#      - unix-build
+#      - unix-makefile-build
+#    env:
+#      PMTILES_VERSION: 1.30.2
+#
+#    steps:
+#    - uses: actions/checkout@v6
+#      with:
+#        sparse-checkout: .github/scripts/verify-generated-tiles.py
+#        sparse-checkout-cone-mode: false
+#
+#    - name: Download generated tiles
+#      uses: actions/download-artifact@v8
+#      with:
+#        pattern: tile-outputs-*
+#        path: generated-tiles
+#
+#    - name: Install pmtiles
+#      run: |
+#        curl -fsSL -o pmtiles.tar.gz "https://github.com/protomaps/go-pmtiles/releases/download/v${PMTILES_VERSION}/go-pmtiles_${PMTILES_VERSION}_Linux_x86_64.tar.gz"
+#        tar -xzf pmtiles.tar.gz
+#        chmod +x pmtiles
+#        sudo mv pmtiles /usr/local/bin/pmtiles
+#        pmtiles version
+#
+#    - name: Verify generated tile archives
+#      run: |
+#        python3 .github/scripts/verify-generated-tiles.py generated-tiles
+
+  # Each platform builds on a runner of its own architecture: arm64 under
+  # QEMU emulation on an x86 runner took 30-40 minutes.
   docker-build:
     env:
       REGISTRY: ghcr.io
       IMAGE_NAME: ${{ github.repository }}
 
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+
+    name: docker-build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    needs:
+      - changes
+      - static-validation
+    if: ${{ needs.changes.outputs.runtime == 'true' && github.ref != 'refs/heads/master' }}
     permissions:
       contents: read
-      packages: write
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -174,23 +544,216 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
+      - name: Read tilemaker version
+        id: version
+        run: |
+          version="$(sed -n '1p' VERSION)"
+          build_version="v${version}+nogit"
+
+          if git rev-parse --git-dir >/dev/null 2>&1; then
+            sha="$(git rev-parse --short=12 HEAD 2>/dev/null || true)"
+            if [ -n "${sha}" ]; then
+              tag="$(git describe --exact-match --tags HEAD 2>/dev/null || true)"
+              dirty=
+              if git diff-index --quiet HEAD -- 2>/dev/null; then
+                dirty_result=0
+              else
+                dirty_result="$?"
+              fi
+              if [ "${dirty_result}" -eq 1 ]; then
+                dirty=.dirty
+              fi
+
+              if [ "${tag}" = "v${version}" ] && [ -z "${dirty}" ]; then
+                build_version="v${version}"
+              else
+                build_version="v${version}+g${sha}${dirty}"
+              fi
+            fi
+          fi
+
+          {
+            echo "version=${version}"
+            echo "build_version=${build_version}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build Docker image
-        uses: docker/build-push-action@v6
-        if: ${{ github.ref != 'refs/heads/master'}}
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: false
+          platforms: ${{ matrix.platform }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
-        if: ${{ github.ref == 'refs/heads/master'}}
+          build-args: |
+            TILEMAKER_VERSION=${{ steps.version.outputs.version }}
+            TILEMAKER_BUILD_VERSION=${{ steps.version.outputs.build_version }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
+
+  # Pushes each platform's image by digest, from a runner of its own
+  # architecture; docker-publish then tags them as one multi-platform image.
+  docker-publish-platform:
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_NAME: ${{ github.repository }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+
+    name: docker-publish-platform (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    needs:
+      - changes
+      - static-validation
+    if: ${{ needs.changes.outputs.runtime == 'true' && github.ref == 'refs/heads/master' }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+
+      - name: Read tilemaker version
+        id: version
+        run: |
+          version="$(sed -n '1p' VERSION)"
+          build_version="v${version}+nogit"
+
+          if git rev-parse --git-dir >/dev/null 2>&1; then
+            sha="$(git rev-parse --short=12 HEAD 2>/dev/null || true)"
+            if [ -n "${sha}" ]; then
+              tag="$(git describe --exact-match --tags HEAD 2>/dev/null || true)"
+              dirty=
+              if git diff-index --quiet HEAD -- 2>/dev/null; then
+                dirty_result=0
+              else
+                dirty_result="$?"
+              fi
+              if [ "${dirty_result}" -eq 1 ]; then
+                dirty=.dirty
+              fi
+
+              if [ "${tag}" = "v${version}" ] && [ -z "${dirty}" ]; then
+                build_version="v${version}"
+              else
+                build_version="v${version}+g${sha}${dirty}"
+              fi
+            fi
+          fi
+
+          {
+            echo "version=${version}"
+            echo "build_version=${build_version}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image by digest
+        id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            TILEMAKER_VERSION=${{ steps.version.outputs.version }}
+            TILEMAKER_BUILD_VERSION=${{ steps.version.outputs.build_version }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          touch "${{ runner.temp }}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-publish:
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_NAME: ${{ github.repository }}
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs:
+      - docker-publish-platform
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: docker-digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value={{date 'YYYY-MM-DD[T]HH-mm'}}
+            type=raw,value=latest
+
+      - name: Create and push the multi-platform image
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
+
+      - name: Inspect image
+        run: |
+          docker buildx imagetools inspect "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}"

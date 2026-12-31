@@ -6,7 +6,7 @@ PLATFORM_PATH := /usr/local
 # First, find what the Lua executable is called
 # - when a new Lua is released, then add it before 5.4 here
 LUA_CMD := $(shell luajit -e 'print("luajit")' 2> /dev/null || lua -e 'print("lua")' 2> /dev/null || lua5.4 -e 'print("lua5.4")' 2> /dev/null || lua5.3 -e 'print("lua5.3")' 2> /dev/null || lua5.2 -e 'print("lua5.2")' 2> /dev/null || lua5.1 -e 'print("lua5.1")' 2> /dev/null)
-ifeq ($(LUA_CMD),"")
+ifeq ($(LUA_CMD),)
   $(error Couldn't find Lua interpreter)
 endif
 $(info Using ${LUA_CMD})
@@ -73,10 +73,23 @@ $(info - library path is ${LUA_LIBS})
 prefix = /usr/local
 
 MANPREFIX := /usr/share/man
-TM_VERSION ?= $(shell git describe --tags --abbrev=0)
-CXXFLAGS ?= -O3 -Wall -Wno-unknown-pragmas -Wno-sign-compare -std=c++14 -pthread -fPIE -DTM_VERSION=$(TM_VERSION) $(CONFIG)
+TM_BASE_VERSION := v$(shell sed -n '1p' VERSION)
+TM_GIT_SHA := $(shell git rev-parse --short=12 HEAD 2>/dev/null)
+TM_GIT_TAG := $(shell git describe --exact-match --tags HEAD 2>/dev/null)
+TM_GIT_DIRTY := $(shell if git diff-index --quiet HEAD -- 2>/dev/null; then :; elif test $$? -eq 1; then printf '.dirty'; fi)
+ifeq ($(TM_GIT_SHA),)
+  TM_VERSION ?= $(TM_BASE_VERSION)+nogit
+else ifeq ($(TM_GIT_TAG)$(TM_GIT_DIRTY),$(TM_BASE_VERSION))
+  TM_VERSION ?= $(TM_BASE_VERSION)
+else
+  TM_VERSION ?= $(TM_BASE_VERSION)+g$(TM_GIT_SHA)$(TM_GIT_DIRTY)
+endif
+CXXFLAGS ?= -O3 -Wall -Wno-unknown-pragmas -Wno-sign-compare -std=c++17 -pthread -fPIE -DTM_VERSION=$(TM_VERSION) $(CONFIG)
 CFLAGS ?= -O3 -Wall -Wno-unknown-pragmas -Wno-sign-compare -std=c99 -fPIE -DTM_VERSION=$(TM_VERSION) $(CONFIG)
-LIB := -L$(PLATFORM_PATH)/lib -Wl,-rpath,$(PLATFORM_PATH)/lib $(LUA_LIBS) -lboost_program_options -lsqlite3 -lboost_filesystem -lboost_system -lshp -pthread
+DEPFLAGS := -MD -MP
+DEPS := $(wildcard src/*.d src/external/*.d src/external/libdeflate/lib/*.d src/external/libdeflate/lib/*/*.d server/*.d test/*.d)
+BOOST_SYSTEM_LIB := $(shell printf 'int main(){return 0;}\n' | $(CXX) -x c++ - -o /tmp/tilemaker-boost-system-check -lboost_system >/dev/null 2>&1 && echo -lboost_system; rm -f /tmp/tilemaker-boost-system-check)
+LIB := -L$(PLATFORM_PATH)/lib -Wl,-rpath,$(PLATFORM_PATH)/lib $(LUA_LIBS) -lboost_program_options -lsqlite3 -lboost_filesystem $(BOOST_SYSTEM_LIB) -lshp -pthread
 INC := -I$(PLATFORM_PATH)/include -isystem ./include -I./src $(LUA_CFLAGS)
 
 # Targets
@@ -86,8 +99,11 @@ all: tilemaker server
 
 tilemaker: \
 	src/attribute_store.o \
+	src/cluster.o \
+	src/config_validator.o \
 	src/coordinates_geom.o \
 	src/coordinates.o \
+	src/declutter.o \
 	src/external/streamvbyte_decode.o \
 	src/external/streamvbyte_encode.o \
 	src/external/streamvbyte_zigzag.o \
@@ -124,6 +140,7 @@ tilemaker: \
 	src/shp_mem_tiles.o \
 	src/shp_processor.o \
 	src/significant_tags.o \
+	src/simplify_buildings.o \
 	src/sorted_node_store.o \
 	src/sorted_way_store.o \
 	src/tag_map.o \
@@ -139,15 +156,22 @@ tilemaker: \
 test: \
 	test_append_vector \
 	test_attribute_store \
+	test_cluster \
+	test_config_validator \
+	test_correct \
 	test_deque_map \
+	test_geom \
 	test_helpers \
 	test_options_parser \
+	test_ordered_batches \
 	test_pbf_reader \
 	test_pooled_string \
 	test_relation_roles \
+	test_shp_mem_tiles \
 	test_significant_tags \
 	test_sorted_node_store \
 	test_sorted_way_store \
+	test_osm_store \
 	test_tile_coordinates_set
 
 test_append_vector: \
@@ -162,9 +186,39 @@ test_attribute_store: \
 	test/attribute_store.test.o
 	$(CXX) $(CXXFLAGS) -o test.attribute_store $^ $(INC) $(LIB) $(LDFLAGS) && ./test.attribute_store
 
+test_cluster: \
+	src/mmap_allocator.o \
+	src/attribute_store.o \
+	src/cluster.o \
+	src/pooled_string.o \
+	test/cluster.test.o
+	$(CXX) $(CXXFLAGS) -o test.cluster $^ $(INC) $(LIB) $(LDFLAGS) && ./test.cluster
+
+test_config_validator: \
+	src/config_validator.o \
+	test/config_validator.test.o
+	$(CXX) $(CXXFLAGS) -o test.config_validator $^ $(INC) $(LIB) $(LDFLAGS) && ./test.config_validator
+
+src/config_schema.h: resources/config-schema.json
+	printf '#ifndef _CONFIG_SCHEMA_H\n#define _CONFIG_SCHEMA_H\n\nstatic const char* CONFIG_SCHEMA = R"TMCONFIGSCHEMA(\n' > $@
+	cat $< >> $@
+	printf '\n)TMCONFIGSCHEMA";\n\n#endif //_CONFIG_SCHEMA_H\n' >> $@
+
+src/config_validator.o: src/config_schema.h
+
+test_correct: \
+	src/geom.o \
+	test/correct.test.o
+	$(CXX) $(CXXFLAGS) -o test.correct $^ $(INC) $(LIB) $(LDFLAGS) && ./test.correct
+
 test_deque_map: \
 	test/deque_map.test.o
 	$(CXX) $(CXXFLAGS) -o test.deque_map $^ $(INC) $(LIB) $(LDFLAGS) && ./test.deque_map
+
+test_geom: \
+	src/geom.o \
+	test/geom.test.o
+	$(CXX) $(CXXFLAGS) -o test.geom $^ $(INC) $(LIB) $(LDFLAGS) && ./test.geom
 
 test_helpers: \
 	src/helpers.o \
@@ -186,6 +240,14 @@ test_options_parser: \
 	src/options_parser.o \
 	test/options_parser.test.o
 	$(CXX) $(CXXFLAGS) -o test.options_parser $^ $(INC) $(LIB) $(LDFLAGS) && ./test.options_parser
+
+test_ordered_batches: \
+	test/ordered_batches.test.o
+	$(CXX) $(CXXFLAGS) -o test.ordered_batches $^ $(INC) $(LIB) $(LDFLAGS) && ./test.ordered_batches
+
+test_osm_store: \
+	test/osm_store.test.o
+	$(CXX) $(CXXFLAGS) -o test.osm_store $^ $(INC) $(LIB) $(LDFLAGS) && ./test.osm_store
 
 test_pooled_string: \
 	src/mmap_allocator.o \
@@ -222,6 +284,22 @@ test_sorted_way_store: \
 	test/sorted_way_store.test.o
 	$(CXX) $(CXXFLAGS) -o test.sorted_way_store $^ $(INC) $(LIB) $(LDFLAGS) && ./test.sorted_way_store
 
+test_shp_mem_tiles: \
+	src/attribute_store.o \
+	src/coordinates.o \
+	src/coordinates_geom.o \
+	src/declutter.o \
+	src/geom.o \
+	src/mmap_allocator.o \
+	src/output_object.o \
+	src/pooled_string.o \
+	src/shp_mem_tiles.o \
+	src/tile_coordinates_set.o \
+	src/tile_data.o \
+	src/tile_sorting.o \
+	test/shp_mem_tiles.test.o
+	$(CXX) $(CXXFLAGS) -o test.shp_mem_tiles $^ $(INC) $(LIB) $(LDFLAGS) && ./test.shp_mem_tiles
+
 test_tile_coordinates_set: \
 	src/tile_coordinates_set.o \
 	test/tile_coordinates_set.test.o
@@ -249,10 +327,12 @@ server: \
 	$(CXX) $(CXXFLAGS) -o tilemaker-server $^ $(INC) $(LIB) $(LDFLAGS)
 
 %.o: %.cpp
-	$(CXX) $(CXXFLAGS) -o $@ -c $< $(INC)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -o $@ -c $< $(INC)
 
 %.o: %.c
-	$(CC) $(CFLAGS) -o $@ -c $< $(INC)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -o $@ -c $< $(INC)
+
+-include $(DEPS)
 
 install:
 	install -m 0755 -d $(DESTDIR)$(prefix)/bin/
@@ -262,6 +342,7 @@ install:
 	@install docs/man/tilemaker.1 ${DESTDIR}${MANPREFIX}/man1/ || true
 
 clean:
-	rm -f tilemaker tilemaker-server src/*.o src/external/*.o src/external/libdeflate/lib/*.o src/external/libdeflate/lib/*/*.o include/*.o include/*.pb.h server/*.o test/*.o
+	rm -f tilemaker tilemaker-server src/*.o src/external/*.o src/external/libdeflate/lib/*.o src/external/libdeflate/lib/*/*.o include/*.o include/*.pb.h server/*.o test/*.o src/config_schema.h
+	rm -f src/*.d src/external/*.d src/external/libdeflate/lib/*.d src/external/libdeflate/lib/*/*.d server/*.d test/*.d
 
 .PHONY: install

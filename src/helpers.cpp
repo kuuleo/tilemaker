@@ -11,12 +11,14 @@
 #include <sys/stat.h>
 #include "external/libdeflate/libdeflate.h"
 #include "helpers.h"
+#include <vector>
 
 #ifdef _MSC_VER
 #define stat64 __stat64
 #endif
 
-#if defined(__APPLE__)
+// stat64 is a glibc extension; elsewhere (macOS, musl, the BSDs) stat is already 64-bit
+#if !defined(_MSC_VER) && !defined(__GLIBC__)
 #define stat64 stat
 #endif
 
@@ -109,25 +111,20 @@ std::string compress_string(const std::string& str,
 	if (compressionlevel != compressor.level)
 		compressor.setLevel(compressionlevel);
 
-	std::string rv;
-	if (asGzip) {
-		size_t maxSize = libdeflate_gzip_compress_bound(compressor.compressor, str.size());
-		rv.resize(maxSize);
-
-		size_t compressedSize = libdeflate_gzip_compress(compressor.compressor, str.data(), str.size(), &rv[0], maxSize);
-		if (compressedSize == 0)
-			throw std::runtime_error("libdeflate_gzip_compress failed");
-		rv.resize(compressedSize);
-	} else {
-		size_t maxSize = libdeflate_zlib_compress_bound(compressor.compressor, str.size());
-		rv.resize(maxSize);
-
-		size_t compressedSize = libdeflate_zlib_compress(compressor.compressor, str.data(), str.size(), &rv[0], maxSize);
-		if (compressedSize == 0)
-			throw std::runtime_error("libdeflate_zlib_compress failed");
-		rv.resize(compressedSize);
-	}
-
+	// Compress into a scratch buffer and return a string of exactly the compressed size. A string
+	// resized down from the compression bound keeps the bound (about the uncompressed size) as its
+	// capacity: the tiles held for the ordered writer then took several times the memory counted.
+	thread_local std::vector<char> scratch;
+	const size_t maxSize = asGzip ? libdeflate_gzip_compress_bound(compressor.compressor, str.size())
+	                              : libdeflate_zlib_compress_bound(compressor.compressor, str.size());
+	if (scratch.size() < maxSize) scratch.resize(maxSize);
+	const size_t compressedSize = asGzip
+		? libdeflate_gzip_compress(compressor.compressor, str.data(), str.size(), scratch.data(), maxSize)
+		: libdeflate_zlib_compress(compressor.compressor, str.data(), str.size(), scratch.data(), maxSize);
+	if (compressedSize == 0)
+		throw std::runtime_error(asGzip ? "libdeflate_gzip_compress failed" : "libdeflate_zlib_compress failed");
+	std::string rv(scratch.data(), compressedSize);
+	if (scratch.size() > (64u << 20)) std::vector<char>().swap(scratch);	// e.g. a huge metadata or leaf
 	return rv;
 }
 
@@ -203,6 +200,13 @@ uint64_t getFileSize(std::string filename) {
 	throw std::runtime_error("unable to stat " + filename);
 }
 
+FilePtr openFile(const std::string &filename, const char *mode) {
+	FilePtr fp(fopen(filename.c_str(), mode));
+	if (fp == nullptr)
+		throw std::runtime_error("unable to open " + filename);
+	return fp;
+}
+
 // Given a file, attempt to divide it into N chunks, with each chunk separated
 // by a newline.
 //
@@ -212,7 +216,7 @@ std::vector<OffsetAndLength> getNewlineChunks(const std::string &filename, uint6
 
 	const uint64_t size = getFileSize(filename);
 	const uint64_t chunkSize = std::max<uint64_t>(size / chunks, 1ul);
-	FILE* fp = fopen(filename.c_str(), "r");
+	FilePtr fp = openFile(filename, "r");
 
 	// Our approach is naive: skip chunkSize bytes, scan for a newline, repeat.
 	//
@@ -226,12 +230,12 @@ std::vector<OffsetAndLength> getNewlineChunks(const std::string &filename, uint6
 		// The last chunk will not be a full `chunkSize`.
 		length = std::min(chunkSize, size - offset);
 
-		if (fseek(fp, offset + length, SEEK_SET) != 0) throw std::runtime_error("unable to seek to " + std::to_string(offset) + " in " + filename);
+		if (fseek(fp.get(), offset + length, SEEK_SET) != 0) throw std::runtime_error("unable to seek to " + std::to_string(offset) + " in " + filename);
 
 		bool foundNewline = false;
 
 		while(!foundNewline) {
-			size_t read = fread(buffer, 1, sizeof(buffer), fp);
+			size_t read = fread(buffer, 1, sizeof(buffer), fp.get());
 			if (read == 0) break;
 			for (int i = 0; i < read; i++) {
 				if (buffer[i] == '\n') {
@@ -248,6 +252,5 @@ std::vector<OffsetAndLength> getNewlineChunks(const std::string &filename, uint6
 		offset += length;
 	}
 
-	fclose(fp);
 	return rv;
 }

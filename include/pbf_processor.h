@@ -3,10 +3,13 @@
 #define _READ_PBF_H
 
 #include <atomic>
+#include <ios>
 #include <string>
 #include <unordered_set>
 #include <vector>
 #include <mutex>
+#include <condition_variable>
+#include <memory>
 #include <map>
 #include "osm_store.h"
 #include "significant_tags.h"
@@ -20,7 +23,7 @@ extern const std::string OptionSortTypeThenID;
 extern const std::string OptionLocationsOnWays;
 
 struct BlockMetadata {
-	long int offset;
+	std::streamoff offset;
 	int32_t length;
 	bool hasNodes;
 	bool hasWays;
@@ -99,7 +102,12 @@ private:
 		uint effectiveShards
 	);
 	bool ScanWays(OsmLuaProcessing& output, PbfReader::PrimitiveGroup& pg, const PbfReader::PrimitiveBlock& pb, const SignificantTags& wayKeys);
-	bool ScanRelations(OsmLuaProcessing& output, PbfReader::PrimitiveGroup& pg, const PbfReader::PrimitiveBlock& pb, const SignificantTags& wayKeys);
+	// Relation blocks: member ways of the largest multipolygon to be processed, found by the
+	// relation scan (by block offset), so that the blocks with the slowest relations are read first
+	std::mutex relationBlockCostMutex;
+	std::map<uint64_t, uint64_t> relationBlockCost;
+
+	bool ScanRelations(OsmLuaProcessing& output, PbfReader::PrimitiveGroup& pg, const PbfReader::PrimitiveBlock& pb, const SignificantTags& wayKeys, uint64_t& cost);
 	bool ReadRelations(
 		OsmLuaProcessing& output,
 		PbfReader::PrimitiveGroup& pg,
@@ -107,7 +115,8 @@ private:
 		const BlockMetadata& blockMetadata,
 		const SignificantTags& wayKeys,
 		uint shard,
-		uint effectiveShards
+		uint effectiveShards,
+		int onlyPass = -1	// 0: only relations with many member ways, 1: only the others
 	);
 
 	inline bool relationIsType(const PbfReader::Relation& rel, int typeKey, int val) {
@@ -120,10 +129,25 @@ private:
 
 	/// Find a string in the dictionary
 	static int findStringPosition(const PbfReader::PrimitiveBlock& pb, const std::string& str);
-	
+
+	// Subdivided blocks (chunks > 1): the first chunk task to arrive decompresses
+	// the block once; the other chunk tasks share the buffer. The entry is erased
+	// when the last chunk releases it, so each pass (shard) re-reads it.
+	struct SharedBlock {
+		std::shared_ptr<const std::string> data;
+		size_t remaining;
+		bool ready;
+		bool failed;
+	};
+	std::shared_ptr<const std::string> acquireSharedBlock(std::istream& infile, const BlockMetadata& blockMetadata);
+	void releaseSharedBlock(const BlockMetadata& blockMetadata);
+
 	OSMStore &osmStore;
 	std::mutex ioMutex;
 	std::atomic<bool> compactWarningIssued;
+	std::mutex sharedBlocksMutex;
+	std::condition_variable sharedBlocksCv;
+	std::map<std::streamoff, SharedBlock> sharedBlocks;
 };
 
 int ReadPbfBoundingBox(const std::string &inputFile, double &minLon, double &maxLon, 

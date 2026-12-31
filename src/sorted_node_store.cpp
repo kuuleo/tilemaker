@@ -1,13 +1,24 @@
 #include <iostream>
 #include <algorithm>
+#include <atomic>
+#include <boost/asio/post.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <cstring>
 #include <string>
 #include <map>
 #include <bitset>
+#include <array>
 #include "sorted_node_store.h"
 #include "external/libpopcnt.h"
 #include "external/streamvbyte.h"
 #include "external/streamvbyte_zigzag.h"
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <immintrin.h>
+#define SORTED_NODE_STORE_SSSE3_DECODE
+#endif
 
 namespace SortedNodeStoreTypes {
 	const uint16_t GroupSize = 256;
@@ -15,12 +26,377 @@ namespace SortedNodeStoreTypes {
 	const uint16_t ChunkAlignment = 16;
 	const uint32_t ChunkCompressed = 1 << 31;
 
+	// Direct-mapped, per-thread cache of decoded compressed chunks.
+	// Decoded values are stored compactly in rank order (the order of the set
+	// bits of the chunk's node mask), together with the mask and the rank at
+	// the start of each mask word, so a hit is a bit test, a popcount and a load.
+	const size_t ChunkCacheBits = 8;
+	const size_t ChunkCacheSize = 1 << ChunkCacheBits;
+	const uint64_t ChunkCacheEmpty = ~0ull;
+
+	struct CachedChunk {
+		uint64_t nodeMask[4];
+		uint32_t rankBase[4];
+		// nodes[0 .. decoded - 1] are valid; the rest is decoded on demand (see extendChunk)
+		uint32_t decoded;
+		uint32_t count;
+		// the two streamvbyte streams: keys, and the data of the next group of 4 to decode
+		const uint8_t* latpKeys;
+		const uint8_t* lonKeys;
+		const uint8_t* latpNext;
+		const uint8_t* lonNext;
+		LatpLon nodes[ChunkSize + 4];
+	};
+
+	struct ChunkCache {
+		ChunkCache() {
+			for (size_t i = 0; i < ChunkCacheSize; i++)
+				keys[i] = ChunkCacheEmpty;
+		}
+
+		// Keys are kept apart from the (large) entries so that untouched
+		// entries are never paged in.
+		uint64_t keys[ChunkCacheSize];
+		CachedChunk entries[ChunkCacheSize];
+	};
+
+	thread_local ChunkCache* chunkCache = nullptr;
+	thread_local std::unique_ptr<ChunkCache> chunkCacheOwner;
+
+	ChunkCache& getChunkCache() {
+		if (chunkCache == nullptr) {
+			chunkCacheOwner.reset(new ChunkCache());
+			chunkCache = chunkCacheOwner.get();
+		}
+		return *chunkCache;
+	}
+
+	inline size_t chunkCacheIndex(uint64_t key) {
+		return (size_t)((key * 0x9E3779B97F4A7C15ull) >> (64 - ChunkCacheBits));
+	}
+
+	std::atomic<uint64_t> nextGeneration(1);
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__POPCNT__) && \
+	defined(HAVE_ASM_POPCNT) && defined(HAVE_CPUID)
+	// Without -mpopcnt, __builtin_popcountll is a call into libgcc. Use the
+	// POPCNT instruction (libpopcnt's popcnt64) when the CPU has it.
+	const bool cpuHasPopcnt = (get_cpuid() & bit_POPCNT) != 0;
+#define SORTED_NODE_STORE_RUNTIME_POPCNT
+#endif
+
+	inline uint64_t popcount64(uint64_t x) {
+#if defined(SORTED_NODE_STORE_RUNTIME_POPCNT)
+		if (cpuHasPopcnt)
+			return popcnt64(x);
+		return ::popcnt64_bitwise(x);
+#elif defined(__GNUC__) || defined(__clang__)
+		return __builtin_popcountll(x);
+#elif defined(_MSC_VER) && defined(_M_X64)
+		return __popcnt64(x);
+#else
+		x = x - ((x >> 1) & 0x5555555555555555ull);
+		x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
+		x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0Full;
+		return (x * 0x0101010101010101ull) >> 56;
+#endif
+	}
+
+	inline unsigned countTrailingZeros64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+		return __builtin_ctzll(x);
+#elif defined(_MSC_VER) && defined(_M_X64)
+		unsigned long index;
+		_BitScanForward64(&index, x);
+		return index;
+#else
+		return popcount64((x & (0 - x)) - 1);
+#endif
+	}
+
+	// Load 8 mask bytes as a word whose bit j is bit (j % 8) of byte (j / 8),
+	// matching how the masks are addressed bytewise. Compiles to a plain load
+	// on little-endian targets.
+	inline uint64_t loadMaskWord(const uint8_t* p) {
+		return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+			((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+	}
+
+	// Number of set bits in the 256-bit mask below position `bit`.
+	inline size_t maskRank(const uint8_t* mask, size_t bit) {
+		const size_t word = bit / 64;
+		size_t rv = 0;
+		for (size_t i = 0; i < word; i++)
+			rv += popcount64(loadMaskWord(mask + i * 8));
+		rv += popcount64(loadMaskWord(mask + word * 8) & ((1ull << (bit % 64)) - 1));
+		return rv;
+	}
+
+	inline size_t maskCount(const uint8_t* mask) {
+		return popcount64(loadMaskWord(mask)) + popcount64(loadMaskWord(mask + 8)) +
+			popcount64(loadMaskWord(mask + 16)) + popcount64(loadMaskWord(mask + 24));
+	}
+
+	inline bool maskTest(const uint8_t* mask, size_t bit) {
+		return mask[bit / 8] & (1 << (bit % 8));
+	}
+
+	// Locate the chunk holding `id`; throws std::out_of_range if its group or
+	// chunk is missing.
+	inline const ChunkInfoBase* findChunk(GroupInfo* const* groups, NodeID id) {
+		const size_t groupIndex = id / (GroupSize * ChunkSize);
+		const size_t chunk = (id % (GroupSize * ChunkSize)) / ChunkSize;
+
+		const GroupInfo* groupPtr = groups[groupIndex];
+
+		if (groupPtr == nullptr) {
+			throw std::out_of_range("SortedNodeStore::at(" + std::to_string(id) + ") uses non-existent group " + std::to_string(groupIndex));
+		}
+
+		if (!maskTest(groupPtr->chunkMask, chunk))
+			throw std::out_of_range("SortedNodeStore: node " + std::to_string(id) + " missing, no chunk");
+		const size_t chunkOffset = maskRank(groupPtr->chunkMask, chunk);
+
+		uint16_t scaledOffset = groupPtr->chunkOffsets[chunkOffset];
+		return (const ChunkInfoBase*)(((const char *)(groupPtr->chunkOffsets + maskCount(groupPtr->chunkMask))) + (scaledOffset * ChunkAlignment));
+	}
+
+	inline LatpLon uncompressedNode(const ChunkInfoBase* basePtr, NodeID id) {
+		const UncompressedChunkInfo* ptr = (const UncompressedChunkInfo*)basePtr;
+		const size_t nodeIndex = id % ChunkSize;
+		if (!maskTest(ptr->nodeMask, nodeIndex))
+			throw std::out_of_range("SortedNodeStore: node " + std::to_string(id) + " missing, no node");
+		const size_t nodeOffset = maskRank(ptr->nodeMask, nodeIndex);
+
+		return ptr->nodes[nodeOffset];
+	}
+
+
+	// Same as svb_zigzag_decode_32 in streamvbyte_zigzag.c.
+	inline int32_t zigzagDecode(uint32_t val) {
+		return (val >> 1) ^ (0-(val & 1));
+	}
+
+	// prev + delta with wrap-around, as zigzag_delta_decode computes it.
+	inline int32_t addDelta(int32_t prev, uint32_t zigzagged) {
+		return (int32_t)((uint32_t)prev + (uint32_t)zigzagDecode(zigzagged));
+	}
+
+	const uint32_t svbLengthMask[4] = { 0xFFu, 0xFFFFu, 0xFFFFFFu, 0xFFFFFFFFu };
+
+	// Read a streamvbyte value of (code + 1) bytes at p; p + 4 must not be
+	// beyond the end of the stream. Assumes little endian, as streamvbyte does.
+	inline uint32_t svbLoadUnchecked(const uint8_t* p, uint32_t code) {
+		uint32_t val;
+		memcpy(&val, p, 4);
+		return val & svbLengthMask[code];
+	}
+
+	// Read a streamvbyte value of (code + 1) bytes at p, never reading at or
+	// beyond `end`.
+	inline uint32_t svbLoad(const uint8_t* p, const uint8_t* end, uint32_t code) {
+		if (end - p >= 4)
+			return svbLoadUnchecked(p, code);
+		uint32_t val = 0;
+		for (uint32_t b = 0; b <= code; b++)
+			val |= (uint32_t)p[b] << (8 * b);
+		return val;
+	}
+
+#ifdef SORTED_NODE_STORE_SSSE3_DECODE
+	// streamvbyte decoding tables: for each key byte (4 x 2-bit length codes), the pshufb
+	// pattern that spreads its 4..16 data bytes into 4 uint32 lanes, and the bytes it uses.
+	struct SvbTables {
+		alignas(16) uint8_t shuffle[256][16];
+		uint8_t length[256];
+		SvbTables() {
+			for (unsigned key = 0; key < 256; key++) {
+				unsigned offset = 0;
+				for (unsigned lane = 0; lane < 4; lane++) {
+					const unsigned bytes = ((key >> (2 * lane)) & 3) + 1;
+					for (unsigned b = 0; b < 4; b++)
+						shuffle[key][lane * 4 + b] = b < bytes ? offset + b : 0x80;
+					offset += bytes;
+				}
+				length[key] = offset;
+			}
+		}
+	};
+	const SvbTables svbTables;
+	const bool cpuHasSsse3 = [] { __builtin_cpu_init(); return __builtin_cpu_supports("ssse3") != 0; }();
+
+	__attribute__((target("ssse3")))
+	inline __m128i svbDecodeDeltas(const uint8_t*& data, uint8_t key, __m128i prev) {
+		__m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)data), _mm_load_si128((const __m128i*)svbTables.shuffle[key]));
+		data += svbTables.length[key];
+		// zigzag decode, then the running sum: lane i = prev + d0 + .. + di (mod 2^32)
+		v = _mm_xor_si128(_mm_srli_epi32(v, 1), _mm_sub_epi32(_mm_setzero_si128(), _mm_and_si128(v, _mm_set1_epi32(1))));
+		v = _mm_add_epi32(v, _mm_slli_si128(v, 4));
+		v = _mm_add_epi32(v, _mm_slli_si128(v, 8));
+		return _mm_add_epi32(v, prev);
+	}
+
+#ifndef SORTED_NODE_STORE_LAZY_QUADS
+#define SORTED_NODE_STORE_LAZY_QUADS 4
+#endif
+	// Values are decoded on demand in steps of this many groups of 4.
+	const size_t LazyQuads = SORTED_NODE_STORE_LAZY_QUADS;
+
+	// Fused streamvbyte + zigzag delta decode of both streams, 4 values at a time, writing
+	// interleaved LatpLons: extends c.nodes so that nodes[rank] is valid (rank < c.count).
+	// Writes whole groups of 4, i.e. up to 3 entries past nodes[count - 1]; the values there
+	// are garbage and never read. Reads up to 15 bytes past the end of the lon stream, as
+	// streamvbyte's own decoder does (each group is followed by STREAMVBYTE_PADDING).
+	__attribute__((target("ssse3"), noinline))
+	void extendChunk(CachedChunk& c, size_t rank) {
+		const size_t keyLen = (c.count - 1 + 3) / 4;
+		// nodes[k] for k >= 1 is the (k - 1)-th delta of group (k - 1) / 4
+		size_t q = (c.decoded - 1) / 4;
+		const size_t qEnd = std::min(keyLen, ((rank - 1) / 4 / LazyQuads + 1) * LazyQuads);
+		const uint8_t* latpPtr = c.latpNext;
+		const uint8_t* lonPtr = c.lonNext;
+		__m128i prevLatp = _mm_set1_epi32(c.nodes[c.decoded - 1].latp);
+		__m128i prevLon = _mm_set1_epi32(c.nodes[c.decoded - 1].lon);
+		LatpLon* dst = c.nodes + 1;
+		for (; q < qEnd; q++) {
+			const __m128i a = svbDecodeDeltas(latpPtr, c.latpKeys[q], prevLatp);
+			const __m128i b = svbDecodeDeltas(lonPtr, c.lonKeys[q], prevLon);
+			prevLatp = _mm_shuffle_epi32(a, 0xFF);
+			prevLon = _mm_shuffle_epi32(b, 0xFF);
+			static_assert(sizeof(LatpLon) == 8, "LatpLon is {int32 latp, int32 lon}");
+			_mm_storeu_si128((__m128i*)(dst + 4 * q), _mm_unpacklo_epi32(a, b));
+			_mm_storeu_si128((__m128i*)(dst + 4 * q + 2), _mm_unpackhi_epi32(a, b));
+		}
+		c.latpNext = latpPtr;
+		c.lonNext = lonPtr;
+		c.decoded = std::min<uint32_t>(c.count, 1 + 4 * qEnd);
+	}
+#endif
+
+	// Decode a compressed chunk into `out`, in rank order.
+	void decodeChunk(const CompressedChunkInfo* ptr, CachedChunk& out) {
+		const size_t latpSize = (ptr->flags >> 10) & ((1 << 10) - 1);
+		const size_t lonSize = ptr->flags & ((1 << 10) - 1);
+
+		uint32_t count = 0;
+		for (size_t w = 0; w < 4; w++) {
+			const uint64_t word = loadMaskWord(ptr->nodeMask + w * 8);
+			out.nodeMask[w] = word;
+			out.rankBase[w] = count;
+			count += popcount64(word);
+		}
+		const size_t n = count - 1;
+
+		const uint8_t* latpData = ptr->data;
+		const uint8_t* lonData = ptr->data + latpSize;
+		int32_t latp = ptr->firstLatp;
+		int32_t lon = ptr->firstLon;
+		out.nodes[0] = { latp, lon };
+		LatpLon* dst = out.nodes + 1;
+		out.count = count;
+
+#ifdef SORTED_NODE_STORE_SSSE3_DECODE
+		if (cpuHasSsse3) {
+			// decoded on demand by cachedNode
+			const size_t keyLen = (n + 3) / 4;
+			out.decoded = 1;
+			out.latpKeys = latpData;
+			out.lonKeys = lonData;
+			out.latpNext = latpData + keyLen;
+			out.lonNext = lonData + keyLen;
+			return;
+		}
+#endif
+		out.decoded = count;
+
+		if (n < 64) {
+			// Fused scalar streamvbyte + zigzag delta decode of both streams.
+			const size_t keyLen = (n + 3) / 4;
+			const uint8_t* latpEnd = latpData + latpSize;
+			const uint8_t* lonEnd = lonData + lonSize;
+			const uint8_t* latpPtr = latpData + keyLen;
+			const uint8_t* lonPtr = lonData + keyLen;
+			// Each value takes at least one byte, so a value followed by at
+			// least 3 more lies at least 4 bytes before the end of its stream.
+			const size_t unchecked = n > 3 ? n - 3 : 0;
+			size_t k = 0;
+			for (; k < unchecked; k++) {
+				const unsigned shift = (k & 3) * 2;
+				const uint32_t latpCode = (latpData[k >> 2] >> shift) & 3;
+				const uint32_t lonCode = (lonData[k >> 2] >> shift) & 3;
+				latp = addDelta(latp, svbLoadUnchecked(latpPtr, latpCode));
+				lon = addDelta(lon, svbLoadUnchecked(lonPtr, lonCode));
+				latpPtr += latpCode + 1;
+				lonPtr += lonCode + 1;
+				dst[k] = { latp, lon };
+			}
+			for (; k < n; k++) {
+				const unsigned shift = (k & 3) * 2;
+				const uint32_t latpCode = (latpData[k >> 2] >> shift) & 3;
+				const uint32_t lonCode = (lonData[k >> 2] >> shift) & 3;
+				latp = addDelta(latp, svbLoad(latpPtr, latpEnd, latpCode));
+				lon = addDelta(lon, svbLoad(lonPtr, lonEnd, lonCode));
+				latpPtr += latpCode + 1;
+				lonPtr += lonCode + 1;
+				dst[k] = { latp, lon };
+			}
+			return;
+		}
+
+		uint32_t latpDeltas[ChunkSize];
+		uint32_t lonDeltas[ChunkSize];
+		streamvbyte_decode(latpData, latpDeltas, n);
+		streamvbyte_decode(lonData, lonDeltas, n);
+		for (size_t k = 0; k < n; k++) {
+			latp = addDelta(latp, latpDeltas[k]);
+			lon = addDelta(lon, lonDeltas[k]);
+			dst[k] = { latp, lon };
+		}
+	}
+
+	// Cache an uncompressed chunk too: copy its nodes, so that later lookups in it are hits
+	// rather than a walk of the group and chunk index each time.
+	inline void fillUncompressed(const UncompressedChunkInfo* ptr, CachedChunk& out) {
+		uint32_t count = 0;
+		for (size_t w = 0; w < 4; w++) {
+			const uint64_t word = loadMaskWord(ptr->nodeMask + w * 8);
+			out.nodeMask[w] = word;
+			out.rankBase[w] = count;
+			count += popcount64(word);
+		}
+		memcpy(out.nodes, ptr->nodes, count * sizeof(LatpLon));
+		out.count = count;
+		out.decoded = count;
+	}
+
+	// Fill a cache entry from the chunk at basePtr, compressed or not.
+	inline void fillEntry(const ChunkInfoBase* basePtr, CachedChunk& out) {
+		if (basePtr->flags & ChunkCompressed)
+			decodeChunk((const CompressedChunkInfo*)basePtr, out);
+		else
+			fillUncompressed((const UncompressedChunkInfo*)basePtr, out);
+	}
+
+	inline LatpLon cachedNode(CachedChunk& cached, NodeID id) {
+		const size_t nodeIndex = id % ChunkSize;
+		const size_t w = nodeIndex / 64;
+		const uint64_t bit = 1ull << (nodeIndex % 64);
+		const uint64_t word = cached.nodeMask[w];
+		if (!(word & bit))
+			throw std::out_of_range("SortedNodeStore: node " + std::to_string(id) + " missing, no node");
+		const size_t rank = cached.rankBase[w] + popcount64(word & (bit - 1));
+#ifdef SORTED_NODE_STORE_SSSE3_DECODE
+		if (rank >= cached.decoded)
+			extendChunk(cached, rank);
+#endif
+		return cached.nodes[rank];
+	}
+
 	struct ThreadStorage {
 		ThreadStorage():
 			collectingOrphans(true),
 			groupStart(-1),
 			localNodes(nullptr),
-			cachedChunk(-1),
 			arenaSpace(0),
 			arenaPtr(nullptr) {}
 		// When SortedNodeStore first starts, it's not confident that it has seen an
@@ -32,10 +408,6 @@ namespace SortedNodeStoreTypes {
 		bool collectingOrphans = true;
 		uint64_t groupStart = -1;
 		std::vector<NodeStore::element_t>* localNodes = nullptr;
-
-		int64_t cachedChunk = -1;
-		std::vector<int32_t> cacheChunkLons;
-		std::vector<int32_t> cacheChunkLatps;
 
 		uint32_t arenaSpace = 0;
 		char* arenaPtr = nullptr;
@@ -65,6 +437,7 @@ SortedNodeStore::SortedNodeStore(bool compressNodes): compressNodes(compressNode
 void SortedNodeStore::reopen()
 {
 	allocatedMemory.clear();
+	generation = nextGeneration++;
 
 	totalNodes = 0;
 	totalGroups = 0;
@@ -95,6 +468,10 @@ bool SortedNodeStore::contains(size_t shard, NodeID id) const {
 
 	const uint64_t nodeMaskByte = (id % ChunkSize) / 8;
 	const uint64_t nodeMaskBit = id % 8;
+
+	// An id beyond the last group (2^34 and up) has no node, as in insert
+	if (groupIndex >= groups.size())
+		return false;
 
 	GroupInfo* groupPtr = groups[groupIndex];
 
@@ -128,86 +505,64 @@ bool SortedNodeStore::contains(size_t shard, NodeID id) const {
 }
 
 LatpLon SortedNodeStore::at(const NodeID id) const {
-	const size_t groupIndex = id / (GroupSize * ChunkSize);
-	const size_t chunk = (id % (GroupSize * ChunkSize)) / ChunkSize;
-	const uint64_t chunkMaskByte = chunk / 8;
-	const uint64_t chunkMaskBit = chunk % 8;
-
-	const uint64_t nodeMaskByte = (id % ChunkSize) / 8;
-	const uint64_t nodeMaskBit = id % 8;
-
-	GroupInfo* groupPtr = groups[groupIndex];
-
-	if (groupPtr == nullptr) {
-		throw std::out_of_range("SortedNodeStore::at(" + std::to_string(id) + ") uses non-existent group " + std::to_string(groupIndex));
+	const uint64_t chunkId = id / ChunkSize;
+	if ((chunkId >> 32) != 0) {
+		// Not cacheable (chunk ids >= 2^32): decode into scratch space.
+		const ChunkInfoBase* basePtr = findChunk(groups.data(), id);
+		if (!(basePtr->flags & ChunkCompressed))
+			return uncompressedNode(basePtr, id);
+		CachedChunk scratch;
+		decodeChunk((const CompressedChunkInfo*)basePtr, scratch);
+		return cachedNode(scratch, id);
 	}
 
-	size_t chunkOffset = 0;
-	{
-		chunkOffset = popcnt(groupPtr->chunkMask, chunkMaskByte);
-		uint8_t maskByte = groupPtr->chunkMask[chunkMaskByte];
-		maskByte = maskByte & ((1 << chunkMaskBit) - 1);
-		chunkOffset += popcnt(&maskByte, 1);
+	// Fast path: the chunk was decoded recently on this thread.
+	const uint64_t key = (generation << 32) | chunkId;
+	ChunkCache& cache = getChunkCache();
+	const size_t cacheIndex = chunkCacheIndex(key);
+	if (cache.keys[cacheIndex] == key)
+		return cachedNode(cache.entries[cacheIndex], id);
 
-		if (!(groupPtr->chunkMask[chunkMaskByte] & (1 << chunkMaskBit)))
-			throw std::out_of_range("SortedNodeStore: node " + std::to_string(id) + " missing, no chunk");
-	}
+	const ChunkInfoBase* basePtr = findChunk(groups.data(), id);
 
-	uint16_t scaledOffset = groupPtr->chunkOffsets[chunkOffset];
-	ChunkInfoBase* basePtr = (ChunkInfoBase*)(((char *)(groupPtr->chunkOffsets + popcnt(groupPtr->chunkMask, 32))) + (scaledOffset * ChunkAlignment));
+	CachedChunk& entry = cache.entries[cacheIndex];
+	fillEntry(basePtr, entry);
+	cache.keys[cacheIndex] = key;
+	return cachedNode(entry, id);
+}
 
-	if (basePtr->flags & ChunkCompressed) {
-		CompressedChunkInfo* ptr = (CompressedChunkInfo*)basePtr;
-		size_t latpSize = (ptr->flags >> 10) & ((1 << 10) - 1);
-		// TODO: we don't actually need the lonSize to decompress the data.
-		//       May as well store it as a sanity check for now.
-		// size_t lonSize = ptr->flags & ((1 << 10) - 1);
-		size_t n = popcnt(ptr->nodeMask, 32) - 1;
+void SortedNodeStore::at(const NodeID* ids, size_t n, LatpLon* out) const {
+	ChunkCache& cache = getChunkCache();
+	// Consecutive ids usually share a chunk: reuse its cache entry directly.
+	uint64_t lastChunkId = ~0ull;
+	CachedChunk* entry = nullptr;
 
-		const size_t neededChunk = groupIndex * ChunkSize + chunk;
-
-		// Really naive caching strategy - just cache the last-used chunk.
-		// Probably good enough?
-		ThreadStorage& tls = s(this);
-		if (tls.cachedChunk != neededChunk) {
-			tls.cachedChunk = neededChunk;
-			tls.cacheChunkLons.reserve(256);
-			tls.cacheChunkLatps.reserve(256);
-
-			uint8_t* latpData = ptr->data;
-			uint8_t* lonData = ptr->data + latpSize;
-			uint32_t recovdata[256] = {0};
-
-			streamvbyte_decode(latpData, recovdata, n);
-			tls.cacheChunkLatps[0] = ptr->firstLatp;
-			zigzag_delta_decode(recovdata, &tls.cacheChunkLatps[1], n, tls.cacheChunkLatps[0]);
-
-			streamvbyte_decode(lonData, recovdata, n);
-			tls.cacheChunkLons[0] = ptr->firstLon;
-			zigzag_delta_decode(recovdata, &tls.cacheChunkLons[1], n, tls.cacheChunkLons[0]);
+	for (size_t i = 0; i < n; i++) {
+		const NodeID id = ids[i];
+		const uint64_t chunkId = id / ChunkSize;
+		if (chunkId == lastChunkId) {
+			out[i] = cachedNode(*entry, id);
+			continue;
 		}
 
-		size_t nodeOffset = 0;
-		nodeOffset = popcnt(ptr->nodeMask, nodeMaskByte);
-		uint8_t maskByte = ptr->nodeMask[nodeMaskByte];
-		maskByte = maskByte & ((1 << nodeMaskBit) - 1);
-		nodeOffset += popcnt(&maskByte, 1);
-		if (!(ptr->nodeMask[nodeMaskByte] & (1 << nodeMaskBit)))
-			throw std::out_of_range("SortedNodeStore: node " + std::to_string(id) + " missing, no node");
+		if ((chunkId >> 32) != 0) {
+			lastChunkId = ~0ull;
+			out[i] = at(id);
+			continue;
+		}
 
-		return { tls.cacheChunkLatps[nodeOffset], tls.cacheChunkLons[nodeOffset] };
+		const uint64_t key = (generation << 32) | chunkId;
+		const size_t cacheIndex = chunkCacheIndex(key);
+		if (cache.keys[cacheIndex] != key) {
+			const ChunkInfoBase* basePtr = findChunk(groups.data(), id);
+			fillEntry(basePtr, cache.entries[cacheIndex]);
+			cache.keys[cacheIndex] = key;
+		}
+		entry = &cache.entries[cacheIndex];
+		lastChunkId = chunkId;
+		out[i] = cachedNode(*entry, id);
 	}
 
-	UncompressedChunkInfo* ptr = (UncompressedChunkInfo*)basePtr;
-	size_t nodeOffset = 0;
-	nodeOffset = popcnt(ptr->nodeMask, nodeMaskByte);
-	uint8_t maskByte = ptr->nodeMask[nodeMaskByte];
-	maskByte = maskByte & ((1 << nodeMaskBit) - 1);
-	nodeOffset += popcnt(&maskByte, 1);
-	if (!(ptr->nodeMask[nodeMaskByte] & (1 << nodeMaskBit)))
-		throw std::out_of_range("SortedNodeStore: node " + std::to_string(id) + " missing, no node");
-
-	return ptr->nodes[nodeOffset];
 }
 
 size_t SortedNodeStore::size() const {
@@ -301,20 +656,31 @@ void SortedNodeStore::finalize(size_t threadNum) {
 	}
 	workerBuffers.clear();
 
-	// Empty the orphanage into the index.
-	std::vector<element_t> copy;
-	for (const auto& entry: orphanage) {
-		for (const auto& orphan: entry.second)
-			copy.push_back(orphan);
-
-		// Orphans may come from different workers, and thus be unsorted.
-		std::sort(
-			copy.begin(),
-			copy.end(), 
-			[](auto const &a, auto const &b) { return a.first < b.first; }
-		);
-		publishGroup(copy);
-		copy.clear();
+	// Empty the orphanage into the index. The groups are independent and publishGroup is what the
+	// workers call during the pass anyway, so publish them from all threads: one after the other,
+	// the planet's leftover groups took ~10 s with every other thread idle.
+	std::vector<const std::vector<element_t>*> orphanGroups;
+	for (const auto& entry: orphanage)
+		orphanGroups.push_back(&entry.second);
+	std::atomic<size_t> nextGroup(0);
+	auto publishOrphans = [&]() {
+		std::vector<element_t> copy;
+		for (size_t i = nextGroup++; i < orphanGroups.size(); i = nextGroup++) {
+			copy.assign(orphanGroups[i]->begin(), orphanGroups[i]->end());
+			// Orphans may come from different workers, and thus be unsorted.
+			std::sort(
+				copy.begin(),
+				copy.end(),
+				[](auto const &a, auto const &b) { return a.first < b.first; }
+			);
+			publishGroup(copy);
+		}
+	};
+	{
+		boost::asio::thread_pool pool(std::max<unsigned int>(1, threadNum));
+		for (unsigned int t = 0; t < std::max<unsigned int>(1, threadNum); t++)
+			boost::asio::post(pool, publishOrphans);
+		pool.join();
 	}
 
 	orphanage.clear();

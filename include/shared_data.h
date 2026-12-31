@@ -37,8 +37,23 @@ struct LayerDef {
 	bool allSourceColumns;
 	bool indexed;
 	std::string indexName;
-	std::map<std::string, uint> attributeMap; // string 0, number 1, bool 2
+	std::map<std::string, uint> attributeMap; // string 0, number 1, bool 2, integer 3
 	bool writeTo;
+	// Decluttering: set after addLayer(), so these live at the end of the struct
+	uint declutterBelow = 0;			// zoom below which point features are thinned out by Score()
+	double declutterDistance = 40;		// how far apart (in 256px screen pixels) they should be kept
+	double declutterThreshold = 0;		// score needed at the layer's minzoom (halves at each zoom)
+	// Clustering: also set after addLayer()
+	uint clusterBelow = 0;				// zoom below which nearby identical points are written as one
+	double clusterDistance = 32;		// how near (in 256px screen pixels) points must be to cluster at clusterBelow-1
+	double clusterRatio = 1.0;			// multiplier applied to clusterDistance at each lower zoom
+	// Geometry repair: also set after addLayer().
+	// Polygons that simplification may have broken are always repaired. With
+	// repairPolygons, polygons that were merely clipped and quantised onto the
+	// integer tile grid (e.g. ocean shapefiles) are repaired too. For those, a
+	// repair must not GROW the polygon, because growing means a hole was filled
+	// and an island would silently disappear.
+	bool repairPolygons = false;
 	
 	const bool useColumn(std::string &col) {
 		return allSourceColumns || (std::find(sourceColumns.begin(), sourceColumns.end(), col) != sourceColumns.end());
@@ -46,6 +61,7 @@ struct LayerDef {
 	
 	static const uint DOUGLAS_PEUCKER = 0;
 	static const uint VISVALINGAM = 1;
+	static const uint BUILDINGS = 2;
 };
 
 ///\brief Defines layers used in map rendering
@@ -72,13 +88,17 @@ public:
 	std::string serialiseToJSON() const;
 };
 
+enum class TileFormat { MVT, MLT };
+
 ///\brief Config read from JSON to control behavior of program
 class Config {
-	
+
 public:
 	class LayerDefinition layers;
 	uint baseZoom, startZoom, endZoom;
+	TileFormat tileFormat;
 	uint mvtVersion, combineBelow;
+	int compressionLevel;	// libdeflate level for tiles (1..12)
 	bool includeID, compress, gzip, highResolution;
 	std::string compressOpt;
 	bool clippingBoxFromJSON;

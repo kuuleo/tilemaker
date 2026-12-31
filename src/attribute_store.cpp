@@ -1,7 +1,9 @@
 #include "attribute_store.h"
+#include "stable_hash.h"
 
 #include <iostream>
 #include <algorithm>
+#include <cstdlib>
 
 // AttributeKeyStore
 thread_local std::map<const std::string*, uint16_t, string_ptr_less_than> tlsKeys2Index;
@@ -16,13 +18,12 @@ uint16_t AttributeKeyStore::key2index(const std::string& key) {
 
 	// Not found, ensure our local map is up-to-date for future calls,
 	// and fall through to the main map.
-	//
-	// Note that we can read `keys` without a lock
+	std::lock_guard<std::mutex> lock(keys2indexMutex);
 	while (tlsKeys2IndexSize < keys2indexSize) {
 		tlsKeys2IndexSize++;
 		tlsKeys2Index[&keys[tlsKeys2IndexSize]] = tlsKeys2IndexSize;
 	}
-	std::lock_guard<std::mutex> lock(keys2indexMutex);
+
 	const auto& rv = keys2index.find(&key);
 
 	if (rv != keys2index.end())
@@ -35,12 +36,12 @@ uint16_t AttributeKeyStore::key2index(const std::string& key) {
 	uint16_t newIndex = keys.size();
 
 	// This is very unlikely. We expect more like 50-100 keys.
-	if (newIndex >= 512)
-		throw std::out_of_range("more than 512 unique keys");
+	if (newIndex >= ATTRIBUTE_MAX_KEYS)
+		throw std::out_of_range("more than " + std::to_string(ATTRIBUTE_MAX_KEYS) + " unique keys");
 
-	keys2indexSize++;
 	keys.push_back(key);
 	keys2index[&keys[newIndex]] = newIndex;
+	keys2indexSize = newIndex;
 	return newIndex;
 }
 
@@ -53,6 +54,15 @@ const std::string& AttributeKeyStore::getKeyUnsafe(uint16_t index) const {
 	// NB: This is unsafe if called before the PBF has been fully read.
 	// If called during the output phase, it's safe.
 	return keys[index];
+}
+
+void AttributeKeyStore::finalize() {
+	finalized = true;
+	// keys2index is ordered by key string
+	ranks.assign(keys.size(), 0);
+	uint16_t rank = 0;
+	for (const auto& it : keys2index)
+		ranks[it.second] = ++rank;
 }
 
 // AttributePair
@@ -101,66 +111,161 @@ const AttributePair& AttributePairStore::getPairUnsafe(uint32_t i) const {
 thread_local uint64_t tlsPairLookups = 0;
 thread_local uint64_t tlsPairLookupsUncached = 0;
 
-thread_local std::vector<const AttributePair*> cachedAttributePairPointers(64);
-thread_local std::vector<uint32_t> cachedAttributePairIndexes(64);
-uint32_t AttributePairStore::addPair(AttributePair& pair, bool isHot) {
-	if (isHot) {
-		{
-			// First, check our thread-local map.
-			const auto& index = tlsHotShard.find(pair);
-			if (index != -1)
-				return index;
-		}
+// Thread-local open-addressing index of pairs we have already looked up or
+// added: maps (pair, isHot) to the index the global store returned. Entries
+// point at elements of pairs[shard], which a deque never moves, and each
+// pointer was taken under the shard lock, so it can be dereferenced without
+// a lock. The index for a given (pair, isHot) never changes (the hot shard
+// only grows, and once full it stays full), so cached results are exact.
+namespace {
+struct PairIndexEntry {
+	const AttributePair* pair;
+	uint32_t tag;
+	uint32_t index;
+};
 
-		// Not found, ensure our local map is up-to-date for future calls,
-		// and fall through to the main map.
-		if (!tlsHotShard.full()) {
-			std::lock_guard<std::mutex> lock(pairsMutex[0]);
-			tlsHotShard = pairs[0];
-		}
+const uint32_t PAIR_INDEX_MIN_SLOTS = 1 << 14;
+const uint32_t PAIR_INDEX_MAX_SLOTS = 1 << 16;
+const uint32_t PAIR_INDEX_PROBES = 8;
 
-		// This might be a popular pair, worth re-using.
-		// Have we already assigned it a hot ID?
-		std::lock_guard<std::mutex> lock(pairsMutex[0]);
-		const auto& index = pairs[0].find(pair);
-		if (index != -1)
-			return index;
+// Bumped by AttributeStore::reset() to invalidate every thread's table.
+std::atomic<uint64_t> pairIndexGeneration(0);
 
-		if (!pairs[0].full()) {
-			pair.ensureStringIsOwned();
-			uint32_t offset = pairs[0].add(pair);
-			uint32_t rv = (0 << (32 - SHARD_BITS)) + offset;
-			return rv;
-		}
+struct PairIndexTable {
+	std::vector<PairIndexEntry> slots;
+	uint32_t mask = 0;
+	uint32_t count = 0;
+	uint32_t victim = 0;
+	uint64_t generation = 0;
+	const void* owner = nullptr;
+
+	static uint32_t home(uint32_t tag, uint32_t mask) {
+		return (tag * 0x9E3779B1u) >> 16 & mask;
 	}
 
-	// This is either not a hot key, or there's no room for in the hot shard.
-	// Throw it on the pile with the rest of the pairs.
-	size_t hash = pair.hash();
-
-	const size_t candidateIndex = hash % cachedAttributePairPointers.size();
-	// Before taking a lock, see if we've seen this attribute pair recently.
-
-	tlsPairLookups++;
-	if (tlsPairLookups % 1024 == 0) {
-		lookups += 1024;
+	void ensure(const void* store) {
+		const uint64_t gen = pairIndexGeneration.load(std::memory_order_acquire);
+		if (owner == store && generation == gen && !slots.empty())
+			return;
+		slots.assign(PAIR_INDEX_MIN_SLOTS, PairIndexEntry{nullptr, 0, 0});
+		mask = PAIR_INDEX_MIN_SLOTS - 1;
+		count = 0;
+		owner = store;
+		generation = gen;
 	}
 
-
-	{
-		const AttributePair* candidate = cachedAttributePairPointers[candidateIndex];
-
-		if (candidate != nullptr && *candidate == pair)
-			return cachedAttributePairIndexes[candidateIndex];
+	bool find(const AttributePair& pair, uint32_t tag, uint32_t& index) const {
+		uint32_t slot = home(tag, mask);
+		for (uint32_t i = 0; i < PAIR_INDEX_PROBES; i++) {
+			const PairIndexEntry& e = slots[(slot + i) & mask];
+			if (e.pair == nullptr)
+				return false;
+			if (e.tag == tag && *e.pair == pair) {
+				index = e.index;
+				return true;
+			}
+		}
+		return false;
 	}
 
+	void place(const PairIndexEntry& entry) {
+		uint32_t slot = home(entry.tag, mask);
+		for (uint32_t i = 0; i < PAIR_INDEX_PROBES; i++) {
+			PairIndexEntry& e = slots[(slot + i) & mask];
+			if (e.pair == nullptr) {
+				e = entry;
+				count++;
+				return;
+			}
+		}
+		// Window full: overwrite an entry (never creates an empty slot, so
+		// lookups that stop at an empty slot stay correct).
+		slots[(slot + (victim++ % PAIR_INDEX_PROBES)) & mask] = entry;
+	}
 
+	void insert(const AttributePair* pair, uint32_t tag, uint32_t index) {
+		if (slots.size() < PAIR_INDEX_MAX_SLOTS && (count + 1) * 2 > slots.size()) {
+			std::vector<PairIndexEntry> old;
+			old.swap(slots);
+			slots.assign(old.size() * 2, PairIndexEntry{nullptr, 0, 0});
+			mask = slots.size() - 1;
+			count = 0;
+			for (const auto& e : old)
+				if (e.pair != nullptr)
+					place(e);
+		}
+		place(PairIndexEntry{pair, tag, index});
+	}
+};
+
+thread_local PairIndexTable tlsPairIndex;
+
+inline size_t coldShardForHash(size_t hash) {
 	size_t shard = hash % ATTRIBUTE_SHARDS;
 	// Shard 0 is for hot pairs -- pick another shard if it gets selected.
 	if (shard == 0) shard = (hash >> 8) % ATTRIBUTE_SHARDS;
 	if (shard == 0) shard = (hash >> 16) % ATTRIBUTE_SHARDS;
 	if (shard == 0) shard = (hash >> 24) % ATTRIBUTE_SHARDS;
 	if (shard == 0) shard = 1;
+	return shard;
+}
+}
+
+uint32_t AttributePairStore::addPair(AttributePair& pair, bool isHot) {
+	const size_t hash = pair.hash();
+	// The low bit of the tag records which path (hot/cold) produced the index.
+	const uint32_t tag = ((uint32_t)((uint64_t)hash ^ ((uint64_t)hash >> 32)) & ~1u) | (isHot ? 1u : 0u);
+
+	PairIndexTable& table = tlsPairIndex;
+	table.ensure(this);
+	{
+		uint32_t cached;
+		if (table.find(pair, tag, cached)) {
+			if (cached >> (32 - SHARD_BITS) != 0) {
+				tlsPairLookups++;
+				if (tlsPairLookups % 1024 == 0)
+					lookups += 1024;
+			}
+			return cached;
+		}
+	}
+
+	if (isHot && hotFull.load(std::memory_order_acquire)) {
+		// The hot shard is full, and so doesn't change any more: no lock needed
+		const auto& index = pairs[0].findWithHash(pair, hash);
+		if (index != -1) {
+			table.insert(&pairs[0][index], tag, index);
+			return index;
+		}
+	} else if (isHot) {
+		// This might be a popular pair, worth re-using.
+		// Have we already assigned it a hot ID?
+		std::lock_guard<std::mutex> lock(pairsMutex[0]);
+		const auto& index = pairs[0].findWithHash(pair, hash);
+		if (index != -1) {
+			table.insert(&pairs[0][index], tag, index);
+			return index;
+		}
+
+		if (!pairs[0].full()) {
+			pair.ensureStringIsOwned();
+			uint32_t offset = pairs[0].addAbsentWithHash(pair, hash);
+			uint32_t rv = (0 << (32 - SHARD_BITS)) + offset;
+			table.insert(&pairs[0][offset], tag, rv);
+			if (pairs[0].full()) hotFull.store(true, std::memory_order_release);
+			return rv;
+		}
+		hotFull.store(true, std::memory_order_release);
+	}
+
+	// This is either not a hot key, or there's no room for in the hot shard.
+	// Throw it on the pile with the rest of the pairs.
+	tlsPairLookups++;
+	if (tlsPairLookups % 1024 == 0) {
+		lookups += 1024;
+	}
+
+	const size_t shard = coldShardForHash(hash);
 
 	std::lock_guard<std::mutex> lock(pairsMutex[shard]);
 
@@ -168,22 +273,21 @@ uint32_t AttributePairStore::addPair(AttributePair& pair, bool isHot) {
 	if (tlsPairLookupsUncached % 1024 == 0)
 		lookupsUncached += 1024;
 
-	const auto& index = pairs[shard].find(pair);
+	const auto& index = pairs[shard].findWithHash(pair, hash);
 	if (index != -1) {
 		const uint32_t rv = (shard << (32 - SHARD_BITS)) + index;
-		cachedAttributePairPointers[candidateIndex] = &pairs[shard][index];
-		cachedAttributePairIndexes[candidateIndex] = rv;
-
+		table.insert(&pairs[shard][index], tag, rv);
 		return rv;
 	}
 
 	pair.ensureStringIsOwned();
-	uint32_t offset = pairs[shard].add(pair);
+	uint32_t offset = pairs[shard].addAbsentWithHash(pair, hash);
 
 	if (offset >= (1 << (32 - SHARD_BITS)))
 		throw std::out_of_range("pair shard overflow");
 
 	uint32_t rv = (shard << (32 - SHARD_BITS)) + offset;
+	table.insert(&pairs[shard][offset], tag, rv);
 	return rv;
 };
 
@@ -260,6 +364,39 @@ void AttributeStore::addAttribute(AttributeSet& attributeSet, std::string const 
 	bool isHot = v >= 0 && v <= 25;
 	attributeSet.addPair(pairStore.addPair(kv, isHot));
 }
+uint32_t AttributeStore::pairIndexWithKeyIndex(uint16_t keyIndex, std::string const &key, const protozero::data_view v, char minzoom) {
+	PooledString ps(&v);
+	AttributePair kv(keyIndex, ps, minzoom);
+	bool isHot = AttributePair::isHot(key, v);
+	return pairStore.addPair(kv, isHot);
+}
+uint32_t AttributeStore::pairIndexWithKeyIndex(uint16_t keyIndex, bool v, char minzoom) {
+	AttributePair kv(keyIndex,v,minzoom);
+	bool isHot = true; // All bools are eligible to be hot pairs
+	return pairStore.addPair(kv, isHot);
+}
+uint32_t AttributeStore::pairIndexWithKeyIndex(uint16_t keyIndex, double v, char minzoom) {
+	AttributePair kv(keyIndex,v,minzoom);
+	bool isHot = v >= 0 && v <= 25 && ceil(v) == v; // Whole numbers in 0..25 are eligible to be hot pairs
+	return pairStore.addPair(kv, isHot);
+}
+uint32_t AttributeStore::pairIndexWithKeyIndex(uint16_t keyIndex, int v, char minzoom) {
+	AttributePair kv(keyIndex,v,minzoom);
+	bool isHot = v >= 0 && v <= 25;
+	return pairStore.addPair(kv, isHot);
+}
+void AttributeStore::addAttributeWithKeyIndex(AttributeSet& attributeSet, uint16_t keyIndex, std::string const &key, const protozero::data_view v, char minzoom) {
+	attributeSet.addPair(pairIndexWithKeyIndex(keyIndex, key, v, minzoom));
+}
+void AttributeStore::addAttributeWithKeyIndex(AttributeSet& attributeSet, uint16_t keyIndex, bool v, char minzoom) {
+	attributeSet.addPair(pairIndexWithKeyIndex(keyIndex, v, minzoom));
+}
+void AttributeStore::addAttributeWithKeyIndex(AttributeSet& attributeSet, uint16_t keyIndex, double v, char minzoom) {
+	attributeSet.addPair(pairIndexWithKeyIndex(keyIndex, v, minzoom));
+}
+void AttributeStore::addAttributeWithKeyIndex(AttributeSet& attributeSet, uint16_t keyIndex, int v, char minzoom) {
+	attributeSet.addPair(pairIndexWithKeyIndex(keyIndex, v, minzoom));
+}
 
 void AttributeSet::finalize() {
 	// Ensure that values are sorted, giving us a canonical representation,
@@ -300,11 +437,17 @@ void AttributeSet::finalize() {
 
 // Remember recently queried/added sets so that we can return them in the
 // future without taking a lock.
-thread_local std::vector<const AttributeSet*> cachedAttributeSetPointers(64);
-thread_local std::vector<AttributeIndex> cachedAttributeSetIndexes(64);
+thread_local std::vector<const AttributeSet*> cachedAttributeSetPointers(256);
+thread_local std::vector<AttributeIndex> cachedAttributeSetIndexes(256);
 
 thread_local uint64_t tlsSetLookups = 0;
 thread_local uint64_t tlsSetLookupsUncached = 0;
+void AttributeStore::noteLookup() {
+	tlsSetLookups++;
+	if (tlsSetLookups % 1024 == 0) {
+		lookups += 1024;
+	}
+}
 AttributeIndex AttributeStore::add(AttributeSet &attributes) {
 	// TODO: there's probably a way to use C++ types to distinguish a finalized
 	// and non-finalized AttributeSet, which would make this safer.
@@ -338,7 +481,7 @@ AttributeIndex AttributeStore::add(AttributeSet &attributes) {
 	if (tlsSetLookupsUncached % 1024 == 0)
 		lookupsUncached += 1024;
 
-	const uint32_t offset = sets[shard].add(attributes);
+	const uint32_t offset = sets[shard].addWithHash(attributes, hash);
 	if (offset >= (1 << (32 - SHARD_BITS)))
 		throw std::out_of_range("set shard overflow");
 
@@ -448,12 +591,60 @@ void AttributeStore::reset() {
 	for (int i = 0; i < cachedAttributeSetPointers.size(); i++)
 		cachedAttributeSetPointers[i] = nullptr;
 
-	for (int i = 0; i < cachedAttributePairPointers.size(); i++)
-		cachedAttributePairPointers[i] = nullptr;
+	pairIndexGeneration++;
+}
+
+int AttributeStore::comparePairsUnsafe(uint32_t a, uint32_t b) const {
+	if (a == b) return 0;
+	const AttributePair& p = pairStore.getPairUnsafe(a);
+	const AttributePair& q = pairStore.getPairUnsafe(b);
+	const uint16_t pRank = keyStore.getRankUnsafe(p.keyIndex), qRank = keyStore.getRankUnsafe(q.keyIndex);
+	if (pRank != qRank) return pRank < qRank ? -1 : 1;
+	if (p.minzoom != q.minzoom) return p.minzoom < q.minzoom ? -1 : 1;
+	if (p.valueType != q.valueType) return p.valueType < q.valueType ? -1 : 1;
+	if (p.hasStringValue()) {
+		if (p.pooledString() < q.pooledString()) return -1;
+		if (q.pooledString() < p.pooledString()) return 1;
+		return 0;
+	}
+	if (p.doubleValue_ < q.doubleValue_) return -1;
+	if (q.doubleValue_ < p.doubleValue_) return 1;
+	return 0;
+}
+
+int AttributeStore::compareContentUnsafe(AttributeIndex a, AttributeIndex b) const {
+	if (a == b) return 0;
+	boost::container::small_vector<uint32_t, 16> x, y;
+	forEachPairIndexCanonicalUnsafe(a, [&](uint32_t pairIndex) { x.push_back(pairIndex); });
+	forEachPairIndexCanonicalUnsafe(b, [&](uint32_t pairIndex) { y.push_back(pairIndex); });
+	for (size_t i = 0; i < x.size() && i < y.size(); i++) {
+		const int c = comparePairsUnsafe(x[i], y[i]);
+		if (c != 0) return c;
+	}
+	if (x.size() != y.size()) return x.size() < y.size() ? -1 : 1;
+	return 0;
+}
+
+uint64_t AttributeStore::contentHashUnsafe(AttributeIndex index) const {
+	// Sum of the pair hashes, so the (index dependent) pair order doesn't matter
+	uint64_t rv = 0;
+	forEachPairUnsafe(index, [&](const AttributePair& p) {
+		uint64_t h = stableCombine(keyStore.getRankUnsafe(p.keyIndex), static_cast<uint64_t>(p.minzoom));
+		h = stableCombine(h, static_cast<uint64_t>(p.valueType));
+		if (p.hasStringValue())
+			h = stableCombine(h, p.pooledString().data(), p.pooledString().size());
+		else
+			h = stableCombine(h, p.doubleValue_);
+		rv += h;
+	});
+	return rv;
 }
 
 void AttributeStore::finalize() {
 	finalized = true;
 	keyStore.finalize();
 	pairStore.finalize();
+	// Nothing is added from now on (the tiles read sets by index): the shards' hash indexes go.
+	// A planet's 46.8M sets are in 4096 shards of ~11,400, each with a table of 32K slots: 512 MB.
+	for (auto& shard : sets) shard.releaseIndex();
 }

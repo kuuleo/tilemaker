@@ -9,10 +9,29 @@
 #include <signal.h>
 #include "helpers.h"
 #include "visvalingam.h"
+#include "simplify_buildings.h"
+#include "cluster.h"
+#include "tile_encode.h"
+#ifdef TILEMAKER_WITH_MLT
+#include "mlt_writer.h"
+#endif
 using namespace std;
 extern bool verbose;
 
+// MvtBackend and the feature encoding: see tile_encode.h
+
+#ifdef TILEMAKER_WITH_MLT
+struct MltBackend {
+	using LayerBuilder = MltLayerBuilder;
+	using PointFeature = MltPointFeatureBuilder;
+	using LinestringFeature = MltLinestringFeatureBuilder;
+	using PolygonFeature = MltPolygonFeatureBuilder;
+	static void addRing(PolygonFeature& fbuilder, uint32_t points, bool outer) { fbuilder.add_ring(points, outer); }
+};
+#endif
+
 thread_local bool enabledUserSignal = false;
+thread_local MultiPolygon scaledMultiPolygon;
 typedef std::vector<OutputObjectID>::const_iterator OutputObjectsConstIt;
 typedef std::pair<OutputObjectsConstIt, OutputObjectsConstIt> OutputObjectsConstItPair;
 
@@ -77,12 +96,31 @@ void ReorderMultiLinestring(MultiLinestring &input, MultiLinestring &output) {
 	}
 }
 
-void RemovePartsBelowSize(MultiPolygon &g, double filterArea) {
+// A small ring is dropped unless it is a slice cut by clipping that is visible in
+// this tile. A ring strictly inside the tile's clipping box was not cut (the actual
+// clip box is never smaller than clippingBox), so its area here is its real area.
+// A ring entirely outside the tile itself only lies in the buffer and is never
+// rendered here; the neighbouring tile judges it on its own.
+static bool CanDropRing(const Ring &ring, const TileBbox &bbox) {
+	Box env = geom::return_envelope<Box>(ring);
+	const Box &clip = bbox.clippingBox;
+	bool insideClippingBox =
+		env.min_corner().x() > clip.min_corner().x() &&
+		env.min_corner().y() > clip.min_corner().y() &&
+		env.max_corner().x() < clip.max_corner().x() &&
+		env.max_corner().y() < clip.max_corner().y();
+	bool outsideTile =
+		env.max_corner().x() <= bbox.minLon  || env.min_corner().x() >= bbox.maxLon ||
+		env.max_corner().y() <= bbox.minLatp || env.min_corner().y() >= bbox.maxLatp;
+	return insideClippingBox || outsideTile;
+}
+
+void RemovePartsBelowSize(MultiPolygon &g, double filterArea, const TileBbox &bbox) {
 	g.erase(std::remove_if(
 		g.begin(),
 		g.end(),
 		[&](const Polygon &poly) -> bool {
-			return std::fabs(geom::area(poly)) < filterArea;
+			return std::fabs(geom::area(poly)) < filterArea && CanDropRing(poly.outer(), bbox);
 		}),
 	g.end());
 	for (auto &outer : g) {
@@ -90,30 +128,25 @@ void RemovePartsBelowSize(MultiPolygon &g, double filterArea) {
 			outer.inners().begin(), 
 			outer.inners().end(), 
 			[&](const Ring &inner) -> bool { 
-				return std::fabs(geom::area(inner)) < filterArea;
+				return std::fabs(geom::area(inner)) < filterArea && CanDropRing(inner, bbox);
 			}),
 		outer.inners().end());
 	}
 }
 
+template<class Backend>
 void writeMultiLinestring(
 	const AttributeStore& attributeStore,
 	const SharedData& sharedData,
-	vtzero::layer_builder& vtLayer,
+	typename Backend::LayerBuilder& vtLayer,
 	const TileBbox& bbox,
 	const OutputObjectID& oo,
 	unsigned zoom,
 	double simplifyLevel,
 	unsigned simplifyAlgo,
-	const MultiLinestring& mls
+	const MultiLinestring& mls,
+	MvtAttributeMemo* attrMemo
 ) {
-	vtzero::linestring_feature_builder fbuilder{vtLayer};
-
-	if (sharedData.config.includeID && oo.id)
-		fbuilder.set_id(oo.id);
-
-	bool hadLine = false;
-
 	MultiLinestring tmp;
 	const MultiLinestring* toWrite = nullptr;
 
@@ -122,105 +155,43 @@ void writeMultiLinestring(
 			if (simplifyAlgo==LayerDef::VISVALINGAM) {
 				tmp.push_back(simplifyVis(ls, simplifyLevel));
 			} else {
+				// buildings algorithm not supported for linestrings, so fall back to DP
 				tmp.push_back(simplify(ls, simplifyLevel));
 			}
+			// A small closed way (e.g. a roundabout) can collapse to its start point,
+			// or to an out-and-back spike: keep it unsimplified instead
+			if (tmp.back().size() < 4 && ls.size() >= 4 && boost::geometry::equals(ls.front(), ls.back()))
+				tmp.back() = ls;
 		}
 		toWrite = &tmp;
 	} else {
 		toWrite = &mls;
 	}
 
-	for (const Linestring& ls : *toWrite) {
-		if (ls.size() <= 1)
-			continue;
-
-		pair<int, int> lastXy = std::make_pair(0, 0);
-
-		// vtzero dislikes linesegments that have zero-length segments,
-		// e.g. where p(x) == p(x + 1). So filter those out.
-		int points = 0;
-		for (const Point& p : ls) {
-			pair<int,int> xy = bbox.scaleLatpLon(p.get<1>(), p.get<0>());
-			if (points == 0 || xy != lastXy) {
-				points++;
-				lastXy = xy;
-			}
-		}
-
-		// A line has at least 2 points.
-		if (points <= 1)
-			continue;
-
-		hadLine = true;
-		fbuilder.add_linestring(points);
-		bool firstPoint = true;
-		for (const Point& p : ls) {
-			pair<int,int> xy = bbox.scaleLatpLon(p.get<1>(), p.get<0>());
-			if (firstPoint || xy != lastXy) {
-				// vtzero doesn't like linesegments with zero-length segments,
-				// so filter those out
-				fbuilder.set_point(xy.first, xy.second);
-				firstPoint = false;
-				lastXy = xy;
-			}
-		}
-	}
-
-	if (hadLine) {
-		// add the properties
-		oo.oo.writeAttributes(attributeStore, fbuilder, zoom);
-		// call commit() when you are done
-		fbuilder.commit();
-	}
+	writeLinestringFeature<Backend>(vtLayer, sharedData.config.includeID, oo, bbox, *toWrite, attributeStore, zoom, attrMemo);
 }
 
-bool writeRing(
-	vtzero::polygon_feature_builder& fbuilder,
-	const Ring& ring
-) {
-	// vtzero doesn't like zero-length segments in rings
-	pair<int, int> lastXy = std::make_pair(0, 0);
-	int points = 0;
-	for (const Point& point : ring) {
-		pair<int, int> xy = std::make_pair(point.get<0>(), point.get<1>());
-		if (points == 0 || xy != lastXy) {
-			points++;
-			lastXy = xy;
-		}
-	}
-
-	// A ring has at least 4 points.
-	if (points <= 3)
-		return false;
-
-	bool firstPoint = true;
-	fbuilder.add_ring(points);
-	for (const Point& point : ring) {
-		pair<int, int> xy = std::make_pair(point.get<0>(), point.get<1>());
-
-		if (firstPoint || xy != lastXy) {
-			firstPoint = false;
-			lastXy = xy;
-			fbuilder.set_point(xy.first, xy.second);
-		}
-	}
-
-	return true;
-}
-
-
+template<class Backend>
 void writeMultiPolygon(
 	const AttributeStore& attributeStore,
 	const SharedData& sharedData,
-	vtzero::layer_builder& vtLayer,
+	typename Backend::LayerBuilder& vtLayer,
 	const TileBbox& bbox,
 	const OutputObjectID& oo,
 	unsigned zoom,
 	double simplifyLevel,
 	unsigned simplifyAlgo,
-	const MultiPolygon& mp
+	bool repairPolygons,
+	const MultiPolygon& mp,
+	MvtAttributeMemo* attrMemo
 ) {
-	MultiPolygon current = bbox.scaleGeometry(mp);
+	bbox.scaleGeometry(scaledMultiPolygon, mp);
+	MultiPolygon &current = scaledMultiPolygon;
+	// Set when every polygon of `current` is individually valid after the
+	// Visvalingam repair and remove_spikes changed nothing. Then the validity
+	// check/repair below is a no-op: repair_multi_polygon keeps individually valid
+	// polygons of a multipolygon as they are, and a single valid polygon is valid.
+	bool knownPolygonsValid = false;
 
 	// Shoelace signed area, in TILE space, used below to force ring winding
 	// after simplification. **Load-bearing, not diagnostics** -- it was named
@@ -232,15 +203,77 @@ void writeMultiPolygon(
 			a += r[i].x() * r[i + 1].y() - r[i + 1].x() * r[i].y();
 		return a / 2.0;
 	};
-
 	if (simplifyLevel>0) {
 		if (simplifyAlgo == LayerDef::VISVALINGAM) {
-			current = simplifyVis(current, simplifyLevel/bbox.xscale);
+			bool allValid = false;
+			simplifyVisInPlace(current, simplifyLevel/bbox.xscale, allValid);
+			const std::size_t numPoints = boost::geometry::num_points(current);
+			geom::remove_spikes(current);
+			knownPolygonsValid = allValid && !verbose && boost::geometry::num_points(current) == numPoints;
 		} else {
-			current = simplify(current, simplifyLevel/bbox.xscale);
+			if (simplifyAlgo == LayerDef::BUILDINGS) {
+				if (current.size() > 1 || boost::geometry::num_points(current)>5) {
+					geom::correct(current); // self-intersections can break simplification
+					simplifyBuildings(current, simplifyLevel/bbox.xscale);
+				}
+			} else {
+				current = simplify(current, simplifyLevel/bbox.xscale);
+			}
+			geom::remove_spikes(current);
 		}
-		geom::remove_spikes(current);
+	}
+	if (geom::is_empty(current))
+		return;
 
+	geom::correct(current);
+
+
+	// Simplification can turn a valid input into a self-intersecting/spiky one;
+	// such polygons are silently dropped by many renderers (missing features), so
+	// those are always repaired. Geometry that was NOT simplified is only invalid
+	// because of the integer quantisation onto the tile grid; repairing that as
+	// well is opt-in per layer ("repair_polygons": true), and uses
+	// the strict area guard so a repair can never fill a hole and hide an island.
+	// The validity check below is only worth its cost when a repair can follow,
+	// so it must include the opt-in - otherwise the option would never trigger.
+	const bool mayRepair = (simplifyLevel > 0 || repairPolygons);
+
+	geom::validity_failure_type failure;
+	// The precheck (sound: "definitely valid" means Boost finds it valid too) answers most
+	// polygons without Boost; verbose wants Boost's reason for an invalid one
+	if (!knownPolygonsValid && (mayRepair || verbose) && (verbose || !multiPolygonDefinitelyValid(current)) && !geom::is_valid(current, failure)) {
+		if (verbose) {
+			cout << "output multipolygon has " << boost_validity_error(failure) << endl;
+
+			if (!geom::is_valid(mp, failure))
+				cout << "input multipolygon has " << boost_validity_error(failure) << endl;
+			else
+				cout << "input multipolygon valid" << endl;
+		}
+
+		if (mayRepair) {
+			bool repaired = repair_multi_polygon(current, /*knownInvalid=*/ true, /*wholeValid=*/ nullptr,
+				simplifyLevel == 0 ? AreaBound::Strict : AreaBound::Lenient);
+
+			if (geom::is_empty(current))
+				return;
+
+			if (verbose && !repaired) {
+				geom::validity_failure_type postFailure;
+				if (!geom::is_valid(current, postFailure))
+					cout << "output multipolygon STILL invalid after repair: " << boost_validity_error(postFailure) << endl;
+			}
+		}
+	}
+
+	// MOVED HERE BY THE 2026-12-31 UPSTREAM MERGE, and the move is the point.
+	// It used to sit at the end of the `simplifyLevel>0` branch, which was safe
+	// only because nothing touched the rings afterwards. Upstream now runs an
+	// unconditional geom::correct() and may run repair_multi_polygon() after
+	// that branch, and both normalise ring orientation -- so left where it was,
+	// this would be silently undone and the shore ticks would go back to the
+	// wrong side. It therefore runs last, immediately before the write.
+	if (simplifyLevel > 0) {
 		// **simplifyVis REVERSES the ring, and the writer reverses again.**
 		// Read straight off the probe rather than reasoned about, after
 		// three attempts that reasoned and were wrong:
@@ -270,48 +303,19 @@ void writeMultiPolygon(
 					std::reverse(inner.begin(), inner.end());
 		}
 	}
-	if (geom::is_empty(current))
-		return;
 
-	geom::validity_failure_type failure;
-	if (verbose && !geom::is_valid(current, failure)) { 
-		cout << "output multipolygon has " << boost_validity_error(failure) << endl; 
-
-		if (!geom::is_valid(mp, failure)) 
-			cout << "input multipolygon has " << boost_validity_error(failure) << endl; 
-		else
-			cout << "input multipolygon valid" << endl;
-	}
-
-	vtzero::polygon_feature_builder fbuilder{vtLayer};
-
-	if (sharedData.config.includeID && oo.id)
-		fbuilder.set_id(oo.id);
-
-	bool hadPoly = false;
-
-	for (const auto& p : current) {
-		const Ring& ring = geom::exterior_ring(p);
-
-		// If we failed to write the outer, no need to write the inners.
-		if (!writeRing(fbuilder, ring))
-			continue;
-
-		hadPoly = true;
-
-		const InteriorRing& interiors = geom::interior_rings(p);
-		for (const Ring& ring : interiors)
-			writeRing(fbuilder, ring);
-	}
-
-	if (hadPoly) {
-		// add the properties
-		oo.oo.writeAttributes(attributeStore, fbuilder, zoom);
-		// call commit() when you are done
-		fbuilder.commit();
-	}
+	writePolygonFeature<Backend>(vtLayer, sharedData.config.includeID, oo, current, attributeStore, zoom, attrMemo);
 }
 
+// Points well beyond the tile's extent aren't written
+static bool pointInTileExtent(const pair<int,int> &xy, const TileBbox &bbox) {
+	const int tile_extent = bbox.hires ? 8192 : 4096;
+	const int margin = 256; // Just in case something happens near the edges.
+	return xy.first >= -margin && xy.first <= tile_extent + margin &&
+	       xy.second >= -margin && xy.second <= tile_extent + margin;
+}
+
+template<class Backend>
 void ProcessObjects(
 	TileDataSource* source,
 	const AttributeStore& attributeStore,
@@ -320,19 +324,54 @@ void ProcessObjects(
 	class SharedData& sharedData,
 	double simplifyLevel,
 	unsigned simplifyAlgo,
+	bool repairPolygons,
 	double filterArea,
 	bool combinePoints,
+	double clusterDistance,
 	bool combineLines,
 	bool combinePolygons,
 	unsigned zoom,
 	const TileBbox &bbox,
-	vtzero::layer_builder& vtLayer
+	typename Backend::LayerBuilder& vtLayer,
+	MvtAttributeMemo* attrMemo
 ) {
+	// Points awaiting clustering, grouped by the attributes they'll be written with
+	struct ClusterGroup {
+		std::vector<std::pair<int,int>> points;
+		std::vector<OutputObjectID> objects;
+	};
+	std::vector<ClusterGroup> clusterGroups;
+	std::unordered_map<AttributeIndex, size_t> groupBySet;
+	std::unordered_map<std::string, size_t> groupByKey;
+	std::string attributeKey;
+
 	for (auto jt = ooSameLayerBegin; jt != ooSameLayerEnd; ++jt) {
 		OutputObjectID oo = *jt;
 		if (zoom < oo.oo.minZoom) { continue; }
 
-		if (oo.oo.geomType == POINT_) {
+		if (oo.oo.geomType == POINT_ && clusterDistance > 0) {
+			LatpLon pos = source->buildNodeGeometry(oo.oo.objectID, bbox);
+			pair<int,int> xy = bbox.scaleLatpLon(pos.latp/10000000.0, pos.lon/10000000.0);
+			if (!pointInTileExtent(xy, bbox)) continue;
+
+			// Group by the attributes as written at this zoom, which may match even
+			// where the attribute sets differ (e.g. a name only shown when zoomed in)
+			const AttributeIndex attributes = oo.oo.attributes;
+			size_t group;
+			auto bySet = groupBySet.find(attributes);
+			if (bySet != groupBySet.end()) {
+				group = bySet->second;
+			} else {
+				clusterAttributeKey(attributeStore, attributes, zoom, attributeKey);
+				auto byKey = groupByKey.emplace(attributeKey, clusterGroups.size());
+				if (byKey.second) clusterGroups.emplace_back();
+				group = byKey.first->second;
+				groupBySet.emplace(attributes, group);
+			}
+			clusterGroups[group].points.push_back(xy);
+			clusterGroups[group].objects.push_back(oo);
+
+		} else if (oo.oo.geomType == POINT_) {
 			// The very first point; below we check if there are more compatible points
 			// so that we can write a multipoint instead of many point features
 
@@ -340,29 +379,20 @@ void ProcessObjects(
 
 			LatpLon pos = source->buildNodeGeometry(jt->oo.objectID, bbox);
 			pair<int,int> xy = bbox.scaleLatpLon(pos.latp/10000000.0, pos.lon/10000000.0);
-			multipoint.push_back(xy);
+			if (pointInTileExtent(xy, bbox)) multipoint.push_back(xy);
 
 			while (jt<(ooSameLayerEnd-1) && oo.oo.compatible((jt+1)->oo) && combinePoints) {
 				jt++;
 				LatpLon pos = source->buildNodeGeometry(jt->oo.objectID, bbox);
 				pair<int,int> xy = bbox.scaleLatpLon(pos.latp/10000000.0, pos.lon/10000000.0);
-				multipoint.push_back(xy);
+				if (pointInTileExtent(xy, bbox)) multipoint.push_back(xy);
 			}
 
-			vtzero::point_feature_builder fbuilder{vtLayer};
-			if (sharedData.config.includeID && oo.id) fbuilder.set_id(oo.id);
-
-			fbuilder.add_points(multipoint.size());
-
-			if (verbose && multipoint.size() > 1)
-				std::cout << "Merging " << multipoint.size() << " points into a multipoint" << std::endl;
-
-			for (const auto &point : multipoint)
-				fbuilder.set_point(point.first, point.second);
-
-			oo.oo.writeAttributes(attributeStore, fbuilder, zoom);
-			fbuilder.commit();
-
+			if (!multipoint.empty()) {
+				if (verbose && multipoint.size() > 1)
+					std::cout << "Merging " << multipoint.size() << " points into a multipoint" << std::endl;
+				writePointFeature<Backend>(vtLayer, sharedData.config.includeID, oo, multipoint, attributeStore, zoom, attrMemo);
+			}
 			oo = *jt;
 		} else {
 			Geometry g;
@@ -378,8 +408,12 @@ void ProcessObjects(
 				// Append successive linestrings, then reorder afterwards
 				while (jt<(ooSameLayerEnd-1) && oo.oo.compatible((jt+1)->oo)) {
 					jt++;
-					MultiLinestring to_merge = boost::get<MultiLinestring>(source->buildWayGeometry(jt->oo.geomType, jt->oo.objectID, bbox));
-					for (auto &ls : to_merge) boost::get<MultiLinestring>(g).emplace_back(ls);
+					try {
+						MultiLinestring to_merge = boost::get<MultiLinestring>(source->buildWayGeometry(jt->oo.geomType, jt->oo.objectID, bbox));
+						for (auto &ls : to_merge) boost::get<MultiLinestring>(g).emplace_back(ls);
+					} catch (std::out_of_range &err) {
+						if (verbose) cerr << "Error while processing geometry " << jt->oo.geomType << "," << static_cast<int>(jt->oo.objectID) <<"," << err.what() << endl;
+					}
 				}
 				MultiLinestring reordered;
 				ReorderMultiLinestring(boost::get<MultiLinestring>(g), reordered);
@@ -391,7 +425,11 @@ void ProcessObjects(
 				std::vector<MultiPolygon> mps;
 				while (jt<(ooSameLayerEnd-1) && oo.oo.compatible((jt+1)->oo)) {
 					jt++;
-					mps.emplace_back( boost::get<MultiPolygon>(source->buildWayGeometry(jt->oo.geomType, jt->oo.objectID, bbox)) );
+					try {
+						mps.emplace_back( boost::get<MultiPolygon>(source->buildWayGeometry(jt->oo.geomType, jt->oo.objectID, bbox)) );
+					} catch (std::out_of_range &err) {
+						if (verbose) cerr << "Error while processing geometry " << jt->oo.geomType << "," << static_cast<int>(jt->oo.objectID) <<"," << err.what() << endl;
+					}
 				}
 				if (!mps.empty()) { 
 					mps.emplace_back(boost::get<MultiPolygon>(g));
@@ -401,14 +439,29 @@ void ProcessObjects(
 			}
 
 			if (oo.oo.geomType == POLYGON_ && filterArea > 0.0) {
-				RemovePartsBelowSize(boost::get<MultiPolygon>(g), filterArea);
+				RemovePartsBelowSize(boost::get<MultiPolygon>(g), filterArea, bbox);
 				if (geom::is_empty(g)) continue;
 			}
 
 			if (oo.oo.geomType == LINESTRING_ || oo.oo.geomType == MULTILINESTRING_)
-				writeMultiLinestring(attributeStore, sharedData, vtLayer, bbox, oo, zoom, simplifyLevel, simplifyAlgo, boost::get<MultiLinestring>(g));
+				writeMultiLinestring<Backend>(attributeStore, sharedData, vtLayer, bbox, oo, zoom, simplifyLevel, simplifyAlgo, boost::get<MultiLinestring>(g), attrMemo);
 			else if (oo.oo.geomType == POLYGON_)
-				writeMultiPolygon(attributeStore, sharedData, vtLayer, bbox, oo, zoom, simplifyLevel, simplifyAlgo, boost::get<MultiPolygon>(g));
+				writeMultiPolygon<Backend>(attributeStore, sharedData, vtLayer, bbox, oo, zoom, simplifyLevel, simplifyAlgo, repairPolygons, boost::get<MultiPolygon>(g), attrMemo);
+		}
+	}
+
+	for (const ClusterGroup &group : clusterGroups) {
+		std::vector<size_t> representatives = clusterPoints(group.points, clusterDistance);
+		if (verbose && representatives.size() < group.points.size())
+			std::cout << "Clustering " << group.points.size() << " points into " << representatives.size() << std::endl;
+
+		if (combinePoints) {
+			std::vector<std::pair<int,int>> multipoint;
+			for (size_t i : representatives) multipoint.push_back(group.points[i]);
+			writePointFeature<Backend>(vtLayer, sharedData.config.includeID, group.objects[representatives.front()], multipoint, attributeStore, zoom, attrMemo);
+		} else {
+			for (size_t i : representatives)
+				writePointFeature<Backend>(vtLayer, sharedData.config.includeID, group.objects[i], { group.points[i] }, attributeStore, zoom, attrMemo);
 		}
 	}
 }
@@ -429,23 +482,12 @@ OutputObjectsConstItPair getObjectsAtSubLayer(
 	return equal_range(data.begin(), data.end(), layerNum, layerComp());
 }
 
-
-
-void ProcessLayer(
-	const SourceList& sources,
-	const AttributeStore& attributeStore,
-	TileCoordinates index,
-	uint zoom, 
-	const std::vector<std::vector<OutputObjectID>>& data,
-	vtzero::vector_tile existingTile,
-	vtzero::tile_builder& tile, 
-	const TileBbox& bbox,
-	const std::vector<uint>& ltx,
-	SharedData& sharedData
+// Copy a layer of a tile we're merging into (MVT only)
+void CopyExistingLayer(
+	vtzero::vector_tile& existingTile,
+	const std::string& layerName,
+	vtzero::layer_builder& vtLayer
 ) {
-	std::string layerName = sharedData.layers.layers[ltx.at(0)].name;
-	vtzero::layer_builder vtLayer{tile, layerName, sharedData.config.mvtVersion, bbox.hires ? 8192u : 4096u};
-
 	vtzero::layer existingLayer = existingTile.get_layer_by_name(layerName);
 	if (existingLayer) {
 		while (auto feature = existingLayer.next_feature()) {
@@ -459,6 +501,22 @@ void ProcessLayer(
 			fb.commit();
 		}
 	}
+}
+
+template<class Backend>
+void ProcessLayer(
+	const SourceList& sources,
+	const AttributeStore& attributeStore,
+	TileCoordinates index,
+	uint zoom,
+	const std::vector<std::vector<OutputObjectID>>& data,
+	typename Backend::LayerBuilder& vtLayer,
+	const TileBbox& bbox,
+	const std::vector<uint>& ltx,
+	SharedData& sharedData,
+	MvtAttributeMemo* attrMemo = nullptr
+) {
+	const std::string& layerName = sharedData.layers.layers[ltx.at(0)].name;
 
 	//TileCoordinate tileX = index.x;
 	TileCoordinate tileY = index.y;
@@ -484,15 +542,20 @@ void ProcessLayer(
 		if (zoom < ld.filterBelow) { 
 			filterArea = meter2degp(ld.filterArea, latp) * pow(2.0, (ld.filterBelow-1) - zoom);
 		}
+		double clusterDistance = 0.0;
+		if (zoom < ld.clusterBelow) {
+			const double extent = bbox.hires ? 8192.0 : 4096.0;
+			clusterDistance = ld.clusterDistance * pow(ld.clusterRatio, (ld.clusterBelow-1) - zoom) * extent / 256.0;
+		}
 		for (size_t i=0; i<sources.size(); i++) {
 			// Loop through output objects
 			auto ooListSameLayer = getObjectsAtSubLayer(data[i], layerNum);
 			auto end = ooListSameLayer.second;
 			if (ld.featureLimit>0 && end-ooListSameLayer.first>ld.featureLimit && zoom<ld.featureLimitBelow) end = ooListSameLayer.first+ld.featureLimit;
-			ProcessObjects(sources[i], attributeStore, 
+			ProcessObjects<Backend>(sources[i], attributeStore,
 				ooListSameLayer.first, end, sharedData, 
-				simplifyLevel, ld.simplifyAlgo,
-				filterArea, ld.combinePoints, zoom < ld.combineLinesBelow, zoom < ld.combinePolygonsBelow, zoom, bbox, vtLayer);
+				simplifyLevel, ld.simplifyAlgo, ld.repairPolygons,
+				filterArea, ld.combinePoints, clusterDistance, zoom < ld.combineLinesBelow, zoom < ld.combinePolygonsBelow, zoom, bbox, vtLayer, attrMemo);
 		}
 	}
 	if (verbose && std::time(0)-start>3) {
@@ -512,11 +575,9 @@ void outputProc(
 	const AttributeStore& attributeStore,
 	const std::vector<std::vector<OutputObjectID>>& data, 
 	TileCoordinates coordinates,
-	uint zoom
+	uint zoom,
+	std::string* rawTile
 ) {
-	// Create tile
-	vtzero::tile_builder tile;
-
 	TileBbox bbox(coordinates, zoom, sharedData.config.highResolution && zoom==sharedData.config.endZoom, zoom==sharedData.config.endZoom);
 	if (sharedData.config.clippingBoxFromJSON && (
 			sharedData.config.maxLon <= bbox.minLon ||
@@ -524,13 +585,6 @@ void outputProc(
 			sharedData.config.maxLat <= bbox.minLat ||
 			sharedData.config.minLat >= bbox.maxLat))
 		return;
-
-	// Read existing tile if merging
-	std::string rawExistingTile;
-	if (sharedData.mergeSqlite) {
-		sharedData.mbtiles.readTileAndUncompress(rawExistingTile, zoom, bbox.index.x, bbox.index.y, sharedData.config.compress, sharedData.config.gzip);
-	}
-	vtzero::vector_tile existingTile{rawExistingTile};
 
 	// Loop through layers
 #ifndef _WIN32
@@ -541,39 +595,62 @@ void outputProc(
 #endif
 	signalStop=false;
 
-	for (auto lt = sharedData.layers.layerOrder.begin(); lt != sharedData.layers.layerOrder.end(); ++lt) {
-		if (signalStop) break;
-		ProcessLayer(sources, attributeStore, coordinates, zoom, data, existingTile, tile, bbox, *lt, sharedData);
+	const uint32_t extent = bbox.hires ? 8192u : 4096u;
+	string outputdata, compressed;
+
+#ifdef TILEMAKER_WITH_MLT
+	if (sharedData.config.tileFormat == TileFormat::MLT) {
+		std::vector<mlt::Encoder::Layer> layers;
+		for (auto lt = sharedData.layers.layerOrder.begin(); lt != sharedData.layers.layerOrder.end(); ++lt) {
+			if (signalStop) break;
+			MltLayerBuilder layer{sharedData.layers.layers[lt->at(0)].name, extent};
+			ProcessLayer<MltBackend>(sources, attributeStore, coordinates, zoom, data, layer, bbox, *lt, sharedData);
+			if (!layer.layer.features.empty()) layers.push_back(std::move(layer.layer));
+		}
+		// .pmtiles output is always gzipped
+		const bool compressed = sharedData.config.compress || sharedData.outputMode == OptionsParser::OutputMode::PMTiles;
+		encodeMltTile(layers, sharedData.config.includeID, compressed, outputdata);
+	} else
+#endif
+	{
+		// Read existing tile if merging
+		std::string rawExistingTile;
+		if (sharedData.mergeSqlite) {
+			sharedData.mbtiles.readTileAndUncompress(rawExistingTile, zoom, bbox.index.x, bbox.index.y, sharedData.config.compress, sharedData.config.gzip);
+		}
+		vtzero::vector_tile existingTile{rawExistingTile};
+
+		thread_local MvtAttributeMemo attrMemo;
+		encodeMvtTile(sharedData.layers, zoom, extent, sharedData.config.mvtVersion, data, sharedData.mergeSqlite, signalStop, attrMemo, outputdata,
+			[&](std::size_t group, vtzero::layer_builder& vtLayer) {
+				const std::vector<uint>& lt = sharedData.layers.layerOrder[group];
+				CopyExistingLayer(existingTile, sharedData.layers.layers[lt.at(0)].name, vtLayer);
+				ProcessLayer<MvtBackend>(sources, attributeStore, coordinates, zoom, data, vtLayer, bbox, lt, sharedData, &attrMemo);
+			});
 	}
+	if (rawTile) *rawTile = outputdata;
 
 	// Write to file or sqlite
-	string outputdata, compressed;
 	if (sharedData.outputMode == OptionsParser::OutputMode::MBTiles) {
 		// Write to sqlite
-		//tile.SerializeToString(&outputdata);
-		tile.serialize(outputdata);
-
-		if (sharedData.config.compress) { compressed = compress_string(outputdata, Z_DEFAULT_COMPRESSION, sharedData.config.gzip); }
+		if (sharedData.config.compress) { compressed = compress_string(outputdata, sharedData.config.compressionLevel, sharedData.config.gzip); }
 		sharedData.mbtiles.saveTile(zoom, bbox.index.x, bbox.index.y, sharedData.config.compress ? &compressed : &outputdata, sharedData.mergeSqlite);
 
 	} else if (sharedData.outputMode == OptionsParser::OutputMode::PMTiles) {
 		// Write to pmtiles
-		tile.serialize(outputdata);
 		sharedData.pmtiles.saveTile(zoom, bbox.index.x, bbox.index.y, outputdata);
 
 	} else {
 		// Write to file
 		stringstream dirname, filename;
 		dirname  << sharedData.outputFile << "/" << zoom << "/" << bbox.index.x;
-		filename << sharedData.outputFile << "/" << zoom << "/" << bbox.index.x << "/" << bbox.index.y << ".pbf";
+		filename << sharedData.outputFile << "/" << zoom << "/" << bbox.index.x << "/" << bbox.index.y
+		         << (sharedData.config.tileFormat == TileFormat::MLT ? ".mlt" : ".pbf");
 		boost::filesystem::create_directories(dirname.str());
 		fstream outfile(filename.str(), ios::out | ios::trunc | ios::binary);
 		if (sharedData.config.compress) {
-			//tile.SerializeToString(&outputdata);
-			tile.serialize(outputdata);
-			outfile << compress_string(outputdata, Z_DEFAULT_COMPRESSION, sharedData.config.gzip);
+			outfile << compress_string(outputdata, sharedData.config.compressionLevel, sharedData.config.gzip);
 		} else {
-			tile.serialize(outputdata);
 			outfile << outputdata;
 		}
 		outfile.close();
