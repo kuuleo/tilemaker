@@ -1821,6 +1821,31 @@ function SetMultilingualNames()
 	local zh = Find("name:zh")
 	if zh ~= "" and zh ~= base then Attribute("name_zh", zh) end
 
+	-- Wikidata fills, under their own attribute rather than merged into the
+	-- keys above. A mapper who tags name:ja knows local usage; Wikidata, by
+	-- construction, knows the encyclopaedia's preferred form -- often the same
+	-- and sometimes not. Merged into one key the difference is unrecoverable
+	-- without a rebuild, so they stay apart and the style's coalesce decides
+	-- precedence: name_ja first, name_ja_wd second.
+	--
+	-- Only these four. For en/es/fr/it/pt the base name IS the translation --
+	-- Catarina is Catarina -- and a fill would write the same string twice.
+	-- These are the four a reader cannot read off the Latin original.
+	--
+	-- No "~= base" guard: the enrichment pass only writes where the OSM tag is
+	-- absent, and a Japanese string is never equal to a Latin one.
+	local ja_wd = Find("drifter:name:ja")
+	if ja_wd ~= "" then Attribute("name_ja_wd", ja_wd) end
+
+	local zh_wd = Find("drifter:name:zh")
+	if zh_wd ~= "" then Attribute("name_zh_wd", zh_wd) end
+
+	local ru_wd = Find("drifter:name:ru")
+	if ru_wd ~= "" then Attribute("name_ru_wd", ru_wd) end
+
+	local ar_wd = Find("drifter:name:ar")
+	if ar_wd ~= "" then Attribute("name_ar_wd", ar_wd) end
+
 	-- Welsh, Irish and Scottish Gaelic. Not in Strings.swift; added because they
 	-- are the only DENSE translation tagging in this extract -- 121,133 objects
 	-- carry name:ga and 37,899 carry name:cy, against 7,104 for all nine of our
